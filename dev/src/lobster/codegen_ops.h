@@ -230,15 +230,24 @@ struct CodeGenOps : virtual CodeGenBase {
 
     void GenMathOp(const BinOp *n, size_t retval, MathOp op) {
         if (retval && (op == MOP_EQ || op == MOP_NE) && GenStringConstCompare(n, op)) return;
-        Gen(n->left, retval);
-        Gen(n->right, retval);
-        if (retval) {
-            // The final tree already contains folded constants. Derive this here so cloning
-            // and substitution need no separate proof to preserve or invalidate. DivCheck
-            // can only fail on zero or minus one.
-            auto divisor = op == MOP_DIV || op == MOP_MOD ? Is<IntConstant>(n->right) : nullptr;
-            auto divisor_safe = divisor && divisor->integer != 0 && divisor->integer != -1;
-            GenMathOp(n->left->exptype, n->right->exptype, n->exptype, op, divisor_safe);
+        // The final tree already contains folded constants. Derive this here so cloning
+        // and substitution need no separate proof to preserve or invalidate. DivCheck
+        // can only fail on zero or minus one.
+        auto divisor = op == MOP_DIV || op == MOP_MOD ? Is<IntConstant>(n->right) : nullptr;
+        auto divisor_safe = divisor && divisor->integer != 0 && divisor->integer != -1;
+        auto ltype = n->left->exptype;
+        auto rtype = n->right->exptype;
+        auto vectype = ltype->t == V_STRUCT_S ? ltype : (rtype->t == V_STRUCT_S ? rtype : TypeRef());
+        // Integer division and modulo can trap at runtime even when their result is unused.
+        auto must_eval = retval || ((op == MOP_DIV || op == MOP_MOD) && !divisor_safe &&
+                                    (ltype->t == V_INT ||
+                                     (!vectype.Null() && vectype->udt->sametype->t == V_INT)));
+        Gen(n->left, must_eval ? 1 : 0);
+        Gen(n->right, must_eval ? 1 : 0);
+        if (must_eval) {
+            auto ptype = !vectype.Null() && op < MOP_LT ? vectype : (retval ? n->exptype : ltype);
+            GenMathOp(ltype, rtype, ptype, op, divisor_safe);
+            if (!retval) TrackUseDef(ValWidth(ptype), 0);
         }
     }
 
@@ -279,46 +288,6 @@ struct CodeGenOps : virtual CodeGenBase {
         }
     }
 
-    void Generate(const Minus &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_SUB);
-    }
-
-    void Generate(const Multiply &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_MUL);
-    }
-
-    void Generate(const Divide &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_DIV);
-    }
-
-    void Generate(const Mod &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_MOD);
-    }
-
-    void Generate(const NotEqual &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_NE);
-    }
-
-    void Generate(const Equal &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_EQ);
-    }
-
-    void Generate(const GreaterThanEq &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_GE);
-    }
-
-    void Generate(const LessThanEq &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_LE);
-    }
-
-    void Generate(const GreaterThan &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_GT);
-    }
-
-    void Generate(const LessThan &node, size_t retval) {
-        GenMathOp(&node, retval, MOP_LT);
-    }
-
     void GenBitOp(const BinOp *n, size_t retval, BitOp op) {
         Gen(n->left, retval);
         Gen(n->right, retval);
@@ -327,26 +296,6 @@ struct CodeGenOps : virtual CodeGenBase {
             TrackUseDef(2, 1);
             WriteExpr(Slot(2, VK_INT), BitExpr(op, Slot(2, VK_INT), Slot(1, VK_INT)));
         }
-    }
-
-    void Generate(const BitAnd &node, size_t retval) {
-        GenBitOp(&node, retval, BIT_AND);
-    }
-
-    void Generate(const BitOr &node, size_t retval) {
-        GenBitOp(&node, retval, BIT_OR);
-    }
-
-    void Generate(const Xor &node, size_t retval) {
-        GenBitOp(&node, retval, BIT_XOR);
-    }
-
-    void Generate(const ShiftLeft &node, size_t retval) {
-        GenBitOp(&node, retval, BIT_ASL);
-    }
-
-    void Generate(const ShiftRight &node, size_t retval) {
-        GenBitOp(&node, retval, BIT_ASR);
     }
 
     void Generate(const UnaryMinus &node, size_t retval) {

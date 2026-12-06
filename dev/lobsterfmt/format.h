@@ -565,7 +565,9 @@ inline string FormatProgram(string_view fn, string_view maindir, vector<Formatte
     map<string, string> changed;
     for (auto &f : before.files) {
         if (!f) continue;
-        auto path = std::filesystem::weakly_canonical(f->path).generic_string();
+        // (absolute first: a relative path to a file that's only in the overlay would stay relative)
+        auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(f->path))
+                        .generic_string();
         // Never the compiler's own modules, wherever they are, unless that's the program.
         auto stock = string_view(path).starts_with(modules) &&
                      !string_view(main).starts_with(modules);

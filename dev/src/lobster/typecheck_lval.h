@@ -214,7 +214,7 @@ struct TypeCheckLval : virtual TypeCheckLocations {
             return ErrorNode(node, "explicit free variable ", Q(node.fvd->name), " not in scope");
         }
         node.fvd->spec.used = true;
-        Node *nn = new IdentRef(node.line, node.fvd->spec.sid);;
+        Node *nn = new IdentRef(node.line, node.fvd->spec.sid);
         if (node.fvd->spec.field) {
             nn = new Dot(node.fvd->spec.field, node.line, nn);
         }
@@ -223,8 +223,8 @@ struct TypeCheckLval : virtual TypeCheckLocations {
         return nn;
     }
 
-    Node *Check(Assign &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node)) return nn;
+    Node *Check(Assign &node, size_t reqret, TypeRef /*parent_bound*/) {
+        if (auto nn = OperatorOverload(node, reqret)) return nn;
         if (LvalueLifetime(*node.left, false) == LT_UNDEF) {
             // A variable that is not initialized yet, or of a function not even typechecked
             // yet, which the left side reported: there is nothing to assign to.
@@ -274,11 +274,7 @@ struct TypeCheckLval : virtual TypeCheckLocations {
             // A field declared by `member` belongs to the method that declares it:
             // it is in scope there once that statement has been reached, and in
             // anything lexically nested in it, but nowhere else.
-            auto visible = false;
-            for (auto ov = scopes.back().sf->overload; ov; ov = ov->sf->lexical_parent) {
-                if (ov == field.member_of) { visible = true; break; }
-            }
-            if (!visible)
+            if (!scopes.back().sf->overload->LexicallyInside(field.member_of))
                 Error(node, "field ", Q(field.id->name), " was declared by a ", Q("member"),
                                 " in ", Q(field.member_of->sf->parent->name), " (",
                                 parser.lex.Location(field.defined_in),
@@ -309,8 +305,8 @@ struct TypeCheckLval : virtual TypeCheckLocations {
         return &node;
     }
 
-    Node *Check(Indexing &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node)) return nn;
+    Node *Check(Indexing &node, size_t reqret, TypeRef /*parent_bound*/) {
+        if (auto nn = OperatorOverload(node, reqret)) return nn;
         TT(node.index, 1, LT_BORROW);
         DecBorrowers(node.index->lt, node);
         auto vtype = node.object->exptype;
@@ -320,23 +316,18 @@ struct TypeCheckLval : virtual TypeCheckLocations {
             (!IsStruct(vtype->t) || !vtype->udt->sametype->Numeric())) {
             RequiresError("vector/string/numeric struct", vtype, node, "container", "", node.object);
             node.exptype = type_error;
-        } else switch (itype->t) {
-            case V_INT:
-                node.exptype = vtype->t == V_VECTOR
-                    ? vtype->Element()
-                    : (IsUDT(vtype->t) ? vtype->udt->sametype : type_int);
-                break;
-            case V_STRUCT_S: {
-                if (vtype->t != V_VECTOR) {
-                    Error(node, "multi-dimensional indexing on non-vector");
-                    node.exptype = type_error;
-                    break;
-                }
-                auto &udt = *itype->udt;
+        } else if (itype->t == V_INT) {
+            node.exptype = vtype->t == V_VECTOR
+                ? vtype->Element()
+                : (IsUDT(vtype->t) ? vtype->udt->sametype : type_int);
+        } else if (itype->t == V_STRUCT_S && itype->udt->sametype->t == V_INT) {
+            if (vtype->t != V_VECTOR) {
+                Error(node, "multi-dimensional indexing on non-vector");
+                node.exptype = type_error;
+            } else {
+                EnsureUDTChecked(*itype->udt, node);
                 node.exptype = vtype;
-                for (auto &field : udt.sfields) {
-                    if (field.type->t != V_INT)
-                        RequiresError("int field", field.type, node, "index");
+                for (int i = 0; i < itype->udt->numslots; i++) {
                     if (node.exptype->t != V_VECTOR) {
                         RequiresError("nested vector", node.exptype, node, "container");
                         node.exptype = type_error;
@@ -344,11 +335,10 @@ struct TypeCheckLval : virtual TypeCheckLocations {
                     }
                     node.exptype = node.exptype->Element();
                 }
-                break;
             }
-            default:
-                RequiresError("int/struct of int", itype, node, "index");
-                node.exptype = type_error;
+        } else {
+            RequiresError("int/struct of int", itype, node, "index");
+            node.exptype = type_error;
         }
         // The element borrows from the vector's elements as one location (see elem_field), which
         // a write to any element, or a builtin that drops elements, is a write to. Only when

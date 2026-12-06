@@ -146,6 +146,11 @@ def generics_tests():
     inner_dict.set("k", 1)
     nested_dict.set("foo", inner_dict)
     test_eq((assert nested_dict.get("foo")).get("k", 0), 1)
+    // Three deep, which ends in >>>.
+    let nested3:DGen<DGen<DGen<int>>>? = nil
+    test_true(nested3 == nil)
+    let deep_dict = dictionary<string, dictionary<string, dictionary<string, int>>>(7)
+    test_true(deep_dict.get("foo") == nil)
 
     // Subclassing generics (types declared at top level): pass a type var on,
     // or fix it.
@@ -237,5 +242,20 @@ def generics_tests():
     let tpt = make_pair_tagged<Pair2<int, string>>()
     test_eq(tpt.pa, 2)
     test_eq(tpt.pb, "t")
+
+    // Type variables nested two or three wrappers deep in method signatures and
+    // typeof field defaults.
+    class DeepWrap<T>:
+        vec_tid = typeof [T]
+        def head2(v:[[T]]) -> T: return v[0][0]
+        def head3(v:[[[T]]]) -> T: return v[0][0][0]
+    let dwi = DeepWrap<int> {}
+    let dws = DeepWrap<string> {}
+    test_eq(dwi.vec_tid, typeof [int])
+    test_eq(dws.vec_tid, typeof [string])
+    test_eq(dwi.head2([[ 42 ]]), 42)
+    test_eq(dws.head2([[ "hi" ]]), "hi")
+    test_eq(dwi.head3([[[ 7 ]]]), 7)
+    test_eq(dws.head3([[[ "ok" ]]]), "ok")
 
 generics_tests()

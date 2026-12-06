@@ -80,6 +80,14 @@ Format: `lobster [ OPTIONS ] [ FILE ] [ -- ARGS ]`
 
 -   `--errors N` : the maximum amount of errors to output, default 10.
 
+-   `--warn-unused` : also warn about functions (each overload), global variables and imports
+    of the program's own files (not those found in a `modules/` directory) that nothing in the
+    program uses. Unused local variables are always warned about.
+
+-   `--index FILE` : write the program's definitions (functions, variables, types, fields,
+    enums) and where each is used to `FILE`, as JSON, for editors. It is written even when
+    the program has errors. The format is described in `dev/src/lobster/index.h`.
+
 -   `--full-error` : Lobster is able to generate _compile time stack traces_ when
     the typechecker fails, but those can get long, so by default they get truncated,
     and only shown for the first error.
@@ -205,6 +213,10 @@ files given, read as part of it.
 -   `-l` : list the files whose formatting differs instead.
 
 -   `-w` : write the result to the files instead.
+
+-   `-import DIR` : look in DIR for modules too, as `lobster --import` does (for a program that
+    imports an engine's or library's modules by name). Can be given more than once. Files under
+    DIR are read but not formatted, like the compiler's own modules.
 
 It exits with 2 if a program can't be formatted safely. It is a separate program, in
 `dev/lobsterfmt`.

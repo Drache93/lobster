@@ -248,18 +248,14 @@ struct CodeGenBase {
                     rettypes.push_back(TypeLT { *n, i });
             }
             // if the caller doesn't want all return values, just pop em
-            if (rettypes.size() > retval) {
-                while (rettypes.size() > retval) {
-                    GenPop(rettypes.back());
-                    rettypes.pop_back();
-                }
+            while (rettypes.size() > retval) {
+                GenPop(rettypes.back());
+                rettypes.pop_back();
             }
             assert(rettypes.size() == retval);
             // Copy return types on temp stack.
-            while (rettypes.size()) {
-                temptypestack.push_back(rettypes.front());
-                rettypes.erase(rettypes.begin());
-            }
+            temptypestack.insert(temptypestack.end(), rettypes.begin(), rettypes.end());
+            rettypes.clear();
         }
         assert(rettypes.empty());
     }

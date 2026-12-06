@@ -342,20 +342,12 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
     }
 
     // A break or continue, which leaves the innermost loop of the function it is in.
-    Node *TypeCheckLoopExit(Node &node) {
+    Node *TypeCheckLoopExit(Node &node, size_t /*reqret*/) {
         if (scopes.back().loop_flow.empty())
             Error(node, Q(node.Name()), " must occur inside a ", Q("while"), " or ", Q("for"));
         else
             RecordLoopFlowExit();
         return VoidNode(node);
-    }
-
-    Node *Check(Break &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckLoopExit(node);
-    }
-
-    Node *Check(Continue &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckLoopExit(node);
     }
 
     Node *Check(Switch &node, size_t reqret, TypeRef /*parent_bound*/) {
@@ -373,9 +365,9 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         ssize_t default_loc = -1;
         ssize_t out_of_range_loc = -1;
         vector<bool> enum_cases;
-        vector<iint> ints_seen;
+        // The values the int cases so far test, a range per pattern.
+        vector<pair<iint, iint>> ints_seen;
         if (ptype->IsEnum()) enum_cases.resize(ptype->e->vals.size());
-        if (ptype->t == V_INT) ints_seen.reserve(64);
         VoidNode(*node.cases);
         FlowBranch merged;
         bool any_fallthrough = false;
@@ -392,33 +384,33 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
                 } else {
                     SubTypeT(c->exptype, ptype, *c, "", "case");
                     DecBorrowers(c->lt, *cas);
-                    auto RegNum = [&](iint vi) {
+                    // The pattern tests the values `lo` to `hi`, however many those are: a
+                    // range is never gone thru a value at a time.
+                    auto RegRange = [&](iint lo, iint hi) {
+                        if (lo > hi) return;  // Tests nothing.
                         if (ptype->IsEnum()) {
-                            assert(c->exptype->IsEnum());
                             for (auto [i, ev] : enumerate(ptype->e->vals)) {
-                                if (ev->val == vi) {
-                                    enum_cases[i] = true;
-                                    break;
-                                }
+                                if (ev->val >= lo && ev->val <= hi) enum_cases[i] = true;
                             }
                         }
-                        for (auto i : ints_seen) {
-                            if (i == vi) Error(*c, "integer value used twice in switch: ", vi);
+                        for (auto [slo, shi] : ints_seen) {
+                            if (lo <= shi && slo <= hi) {
+                                Error(*c, "integer value used twice in switch: ",
+                                      std::max(lo, slo));
+                                break;
+                            }
                         }
-                        ints_seen.push_back(vi);
+                        ints_seen.push_back({ lo, hi });
                     };
                     if (auto r = Is<Range>(c)) {
                         VTValue vs, ve;
-                        if (r->start->ConstVal(this, vs) == V_INT && r->end->ConstVal(this, ve) == V_INT) {
-                            for (auto ei = vs.i; ei <= ve.i; ei++) {
-                                RegNum(ei);
-                            }
+                        if (r->start->ConstVal(this, vs) == V_INT &&
+                            r->end->ConstVal(this, ve) == V_INT) {
+                            RegRange(vs.i, ve.i);
                         }
                     } else {
                         VTValue v;
-                        if (c->ConstVal(this, v) == V_INT) {
-                            RegNum(v.i);
-                        }
+                        if (c->ConstVal(this, v) == V_INT) RegRange(v.i, v.i);
                     }
                 }
             }
@@ -632,8 +624,8 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
             auto ic = new IntConstant(node.line, cval.i);
             ic->from = st.default_bool_type->Lookup(cval.i);
             auto intc = ic->TypeCheck(ASTChecker(), 1, {});
-            if (node.child->SideEffectRec()) {
-                // must retain side effects.
+            if (node.child->SideEffectRec() || node.child->MayTrapRec()) {
+                // must retain side effects and runtime traps.
                 auto seq = new Seq(node.child->line, node.child, intc);
                 seq->exptype = node.exptype;
                 seq->lt = LT_ANY;

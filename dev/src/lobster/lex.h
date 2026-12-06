@@ -306,8 +306,8 @@ struct Lex : LoadedFile {
     static bool IsXDigit(char c) { return IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
     static bool IsAlNum(char c) { return IsAlpha(c) || IsDigit(c); }
 
-    static bool IsIdentStart(char c) { return IsAlpha(c) || c == '_' || c < 0; }
-    static bool IsIdentCont(char c) { return IsAlNum(c) || c == '_' || c < 0; }
+    static bool IsIdentStart(char c) { return IsAlpha(c) || c == '_' || (uint8_t)c >= 0x80; }
+    static bool IsIdentCont(char c) { return IsAlNum(c) || c == '_' || (uint8_t)c >= 0x80; }
 
     TType NextToken() {
         line = tokline;
@@ -563,6 +563,7 @@ struct Lex : LoadedFile {
                             break;
                         case 't':
                             if (sattr == TName(T_TYPEOF)) return T_TYPEOF;
+                            if (sattr == TName(T_TYPEIDTYPE)) return T_TYPEIDTYPE;
                             break;
                         case 'u':
                             if (sattr == TName(T_UNION)) return T_UNION;
@@ -603,11 +604,12 @@ struct Lex : LoadedFile {
                         sattr = string_view(tokenstart, p - tokenstart);
                         // Note: unsigned, we allow hex constants to poke into the sign bit.
                         ival = parse_int<uint64_t>(sattr.substr(2), 16, &ec);
-                        if (ec != std::errc()) Report("hex constant overflow");
+                        if (ec == std::errc::result_out_of_range) Report("hex constant overflow");
+                        else if (ec != std::errc()) Report("hex constant has no digits");
                         return T_INT;
                     } else {
                         while (IsDigit(*p)) p++;
-                        if (!isfloat && *p == '.' && *(p + 1) != '.' && !IsAlpha(*(p + 1))) {
+                        if (!isfloat && *p == '.' && *(p + 1) != '.' && !IsIdentStart(*(p + 1))) {
                             p++;
                             isfloat = true;
                             while (IsDigit(*p)) p++;
@@ -615,6 +617,7 @@ struct Lex : LoadedFile {
                         if (isfloat && (*p == 'e' || *p == 'E')) {
                             p++;
                             if (*p == '+' || *p == '-') p++;
+                            if (!IsDigit(*p)) Report("float exponent has no digits");
                             while (IsDigit(*p)) p++;
                         }
                         sattr = string_view(tokenstart, p - tokenstart);
@@ -632,9 +635,10 @@ struct Lex : LoadedFile {
                     islf = false;  // Support "builder" APIs.
                     return T_DOT;
                 }
-                auto tok = c < ' ' || c >= 127
-                    ? cat("[ascii ", int(c), "]")
-                    : cat("\'", string(1, char(c)), "\'");
+                auto u = (uint8_t)c;
+                auto tok = u < ' ' || u >= 127
+                    ? cat("[ascii ", int(u), "]")
+                    : cat("\'", string(1, c), "\'");
                 Report("illegal token: " + tok);
                 break;
             }
@@ -736,6 +740,13 @@ struct Lex : LoadedFile {
                     return c - (c < 'a' ? 'A' : 'a') + 10;
                 };
                 switch (c = *p++) {
+                    case 0:
+                    case '\r':
+                    case '\n':
+                        // Nothing to escape: the constant ends here unclosed, which is for
+                        // the loop to find, the end of the source included.
+                        p--;
+                        continue;
                     case 'n': c = '\n'; break;
                     case 't': c = '\t'; break;
                     case 'r': c = '\r'; break;
@@ -802,7 +813,7 @@ struct Lex : LoadedFile {
                 break;
             default:
                 // Allow UTF-8 chars.
-                if ((c >= 0 && c < ' ') || c == 127)
+                if ((uint8_t)c < ' ' || (uint8_t)c == 127)
                     Report("unprintable character in string constant");
                 sval += c;
         };
@@ -869,7 +880,7 @@ struct Lex : LoadedFile {
         last_error_token = token_count;
         auto err = FormatError(msg, ln);
         if (!reported_errors.insert(err.substr(0, err.find('\n'))).second) return;
-        if (num_errors == max_errors) errors += cat("\n(max errors reached, --error to see more) ");
+        if (num_errors == max_errors) errors += "\n(max errors reached, --errors to see more)";
         if (++num_errors > max_errors) return;
         if (!errors.empty()) errors += "\n";
         errors += err;

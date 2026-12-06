@@ -601,5 +601,44 @@ def abstract_structs_tests():
             x:int
         return 1
         """, [ "serializable attribute only for non-generic non-abstract classes and structs" ])
+    // The id a type is serialized by is an integer in range, however it is written.
+    expect_errors("""
+        class A:
+            attribute serializable = first
+            x:int
+        class B:
+            attribute serializable = "2"
+            x:int
+        class C:
+            attribute serializable = 3.5
+            x:int
+        class D:
+            attribute serializable = 0x20000
+            x:int
+        class E:
+            attribute serializable = 0x20
+            x:int
+        class F:
+            attribute serializable = 33
+            x:int
+        """, [ "serializable attribute value must be an integer, found `first`",
+               "serializable attribute value must be an integer, found `\"2\"`",
+               "serializable attribute value must be an integer, found `3.5`",
+               "serializable attribute value out of range" ])
+    // A struct containing a member of an abstract struct family is not a numeric
+    // struct (the member's hidden type/padding slots are not fields).
+    expect_errors("""
+        abstract struct V
+        struct B : V
+            x:int
+        struct Outer:
+            b:B
+            y:int
+        let o = Outer { B { 10 }, 20 }
+        let s = o + o
+        let k = o[0]
+        return 1
+        """, [ "requires type `numeric/string/struct`",
+               "requires type `vector/string/numeric struct`" ])
 
 abstract_structs_tests()

@@ -150,7 +150,7 @@ def typecheck_recovery_tests():
         print(length(1.5) + 1)
         let z:float = "s"
         return 1
-        """, [ "too many arguments for substring", "wrong number of many arguments for substring",
+        """, [ "too many arguments for substring", "wrong number of arguments for substring",
                "arguments match no overloads of length", "requires type `float`, got `string`" ])
     expect_errors("""
         let a = 1
@@ -564,14 +564,15 @@ def typecheck_recovery_tests():
     expect_errors("""
         print("a" - 1)
         print(1 < "a")
-        print(typeof int == typeof float)
+        print(typeof int < typeof float)
         print(-"a")
         print([ 1 ] * 2)
         let z:float = "s"
         return 1
         """, [ "`-` (left argument) requires type `numeric/struct`, got `string`",
                "`<` doesn\'t work on `int` and `string`",
-               "requires type", "requires type `numeric / numeric struct`, got `string`",
+               "`<` doesn\'t work on `typeid<int>` and `typeid<float>`",
+               "requires type `numeric / numeric struct`, got `string`",
                "`*` (left argument) requires type `numeric/struct`, got `[int]`",
                "requires type `float`, got `string`" ])
 
@@ -755,12 +756,76 @@ def typecheck_recovery_tests():
         """, [ "nil cannot take type `int`, which cannot be nilable",
                "nil cannot take type `float`, which cannot be nilable",
                "requires type `float`, got `string`" ])
+    // Neither is there a nil of a type variable bound to such a type.
+    expect_errors("""
+        def f<T>(x:T):
+            let n = nil::T
+            return n
+        f("a")
+        f(1)
+        let z:float = "s"
+        """, [ "cannot construct nillable type from `int`",
+               "requires type `float`, got `string`" ])
     // A value where a builtin wants a type, which its result would have been of.
     expect_errors("""
         let v, err = parse_data(1 - 1, "2")
         let z:float = "s"
         return v or err
-        """, [ "`parse_data` (1st argument) requires type `typeid(any)`, got `int`",
+        """, [ "`parse_data` (1st argument) requires type `typeid`, got `int`",
                "requires type `float`, got `string`" ])
+    // A `typeid` where a builtin has to know the type it is of to type its result.
+    expect_errors("""
+        def p(t:typeid): return parse_data(t, "2")
+        let v, err = p(typeof int)
+        let z:float = "s"
+        return v or err
+        """, [ "`parse_data` returns a value of the type its typeid is of, which a `typeid`",
+               "requires type `float`, got `string`" ])
+    // Packed structs and abstract struct family members are not structs of int
+    // for multi-dimensional vector indexing.
+    expect_errors("""
+        struct PackedIdx:
+            x:int<8>
+            y:int<8>
+        abstract struct FamIdx
+        struct FamSub : FamIdx
+            x:int
+            y:int
+        let g = [ [ 1, 2 ], [ 3, 4 ] ]
+        let a = g[PackedIdx { 0, 1 }]
+        let b = g[FamSub { 0, 1 }]
+        return a + b
+        """, [ "requires type `int/struct of int`, got `PackedIdx`",
+               "requires type `int/struct of int`, got `FamSub`" ])
+    // Compound assignments and ++/-- do not coerce/flip the target lvalue or
+    // forge non-enum values into enum or typeid variables.
+    expect_errors("""
+        enum col:
+            red = 1
+            green
+        enum_flags bits:
+            f1
+            f2
+        var t = typeof int
+        t |= 1
+        var c = red
+        c |= 999
+        c += green
+        c++
+        var f = f1
+        f |= 999
+        f <<= 1
+        var x = 5
+        x += int2 { 1, 2 }
+        x += float2 { 1.0, 2.0 }
+        return x
+        """, [ "`|=` (left argument) requires type `int/enum_flags`, got `typeid<int>`",
+               "`|=` (left argument) requires type `int/enum_flags`, got `col`",
+               "`+=` (left argument) requires type `int/float/string/struct`, got `col`",
+               "`++` requires type `int/float`, got `col`",
+               "`|=` (right argument) requires type `bits`, got `int`",
+               "`<<=` (left argument) requires type `int`, got `bits`",
+               "`+=` (right argument) requires type `int`, got `int2`",
+               "`+=` (right argument) requires type `int`, got `float2`" ])
 
 typecheck_recovery_tests()

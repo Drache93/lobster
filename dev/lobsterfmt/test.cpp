@@ -437,6 +437,9 @@ int main(int argc, char **argv) {
         else paths.push_back(argv[i]);
     }
     auto dir = (fs::temp_directory_path() / "lobsterfmt_golden/").generic_string();
+    // The goldens' program is read from here, so it has to be there before the first one, as it is
+    // on a machine that ran this before.
+    fs::create_directories(dir);
     auto golden = dir + "golden.lobster";
     Overlay()[dir + "prelude.lobster"] = string(prelude);
     const string_view header = "import .prelude\n";

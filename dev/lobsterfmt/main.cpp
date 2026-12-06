@@ -63,8 +63,8 @@ static bool WriteFormatted(const string &file, string_view result) {
 // Formats the program, returning whether that was possible: only `given` of it if there are any.
 // A file that's in several programs given has to come out the same in each, in `seen`. Nothing gets
 // written until all programs are known to be fine, see main.
-static bool Program(const char *exe, const string &program, const vector<string> &given, bool list,
-                    bool write, map<string, string> &seen) {
+static bool Program(const char *exe, const string &program, const vector<string> &given,
+                    const vector<string> &imports, bool list, bool write, map<string, string> &seen) {
     if (!fs::is_regular_file(program)) {
         std::cerr << program << ": no such file\n";
         return false;
@@ -74,6 +74,8 @@ static bool Program(const char *exe, const string &program, const vector<string>
         std::cerr << program << ": can't find the location of the modules\n";
         return false;
     }
+    // As lobster --import: more folders `import` looks in, e.g. an engine's modules.
+    for (auto &import : imports) AddDataDir(import);
     auto maindir = fs::absolute(program).lexically_normal().parent_path().generic_string() + "/";
     auto canonical = [](const string &path) { return fs::weakly_canonical(path).string(); };
     // Which path the compiler loads each from, by what it is on disk.
@@ -134,29 +136,30 @@ int main(int argc, char **argv) {
     min_output_level = OUTPUT_ERROR;
     auto list = false, write = false;
     string program;
-    vector<string> paths;
+    vector<string> paths, imports;
     for (int i = 1; i < argc; i++) {
         string_view arg = argv[i];
         if (arg == "-l") list = true;
         else if (arg == "-w") write = true;
         else if (arg == "-program" && i + 1 < argc) program = argv[++i];
+        else if ((arg == "-import" || arg == "--import") && i + 1 < argc) imports.push_back(argv[++i]);
         else if (arg.starts_with("-")) {
             std::cerr << "unknown flag " << arg << "\n";
             return 2;
         } else paths.push_back(argv[i]);
     }
     if (paths.empty()) {
-        std::cerr << "usage: lobsterfmt [-l] [-w] [-program program.lobster] file.lobster ...\n";
+        std::cerr << "usage: lobsterfmt [-l] [-w] [-import dir ...] [-program program.lobster] file.lobster ...\n";
         return 2;
     }
     auto status = 0;
     map<string, string> seen;
     try {
         if (!program.empty()) {
-            if (!Program(argv[0], program, paths, list, write, seen)) status = 2;
+            if (!Program(argv[0], program, paths, imports, list, write, seen)) status = 2;
         } else {
             for (auto &path : paths) {
-                if (!Program(argv[0], path, {}, list, write, seen)) status = 2;
+                if (!Program(argv[0], path, {}, imports, list, write, seen)) status = 2;
             }
         }
     } catch (const fs::filesystem_error &e) {
