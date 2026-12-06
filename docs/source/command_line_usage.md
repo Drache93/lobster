@@ -206,5 +206,9 @@ files given, read as part of it.
 
 -   `-w` : write the result to the files instead.
 
+-   `-import DIR` : look in DIR for modules too, as `lobster --import` does (for a program that
+    imports an engine's or library's modules by name). Can be given more than once. Files under
+    DIR are read but not formatted, like the compiler's own modules.
+
 It exits with 2 if a program can't be formatted safely. It is a separate program, in
 `dev/lobsterfmt`.
