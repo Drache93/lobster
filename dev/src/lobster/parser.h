@@ -23,6 +23,8 @@ struct Parser {
     vector<GUDT *> gudtstack;
     bool call_noparens = false;
     set<string> pakfiles;
+    // Each file imported, where it was first imported, and its fileidx.
+    vector<pair<Line, int>> imports;
     struct BlockScope {
         Block *block;
         int for_nargs;
@@ -334,6 +336,7 @@ struct Parser {
                 if (st.scopelevels.size() != 1)
                     Error("import must be used at file scope");
                 lex.Next();
+                Line import_at = lex;
                 auto from = IsNext(T_FROM);
                 string fn;
                 bool relative = false;
@@ -380,7 +383,10 @@ struct Parser {
                 if (!AtEndOfFile()) Expect(T_LINEFEED);
                 // A file already imported elsewhere is not included again,
                 // and thus also has no T_ENDOFINCLUDE to close a scope with.
-                if (lex.Include(fn, true, relative)) st.StartOfInclude();
+                if (lex.Include(fn, true, relative)) {
+                    imports.push_back({ import_at, lex.fileidx });
+                    st.StartOfInclude();
+                }
                 // Parses the first statement of the included file, or, if
                 // there was none, the next statement of the current one.
                 if (!AtEndOfFile()) ParseTopExp(list);
@@ -434,6 +440,7 @@ struct Parser {
                     // A line holds one or more values.
                     do {
                         auto evname = st.MaybeMakeNameSpace(ExpectId(), true);
+                        Line evline = lex;
                         if (IsNext(T_ASSIGN)) {
                             auto e = ParseExp();
                             VTValue val;
@@ -448,6 +455,7 @@ struct Parser {
                         ev->isprivate = isprivate;
                         ev->val = cur;
                         ev->e = def;
+                        ev->line = evline;
                         for (auto &prev : def->vals) {
                             if (prev->val == cur) {
                                 Error("enum value ", Q(evname), " has the same value as ",
@@ -537,6 +545,8 @@ struct Parser {
                     cid->isprivate = true;
                     cid->giventype = { type_int };
                     cid->Assign(lex);
+                    // Not written by the user, so not reported as unused.
+                    cid->Read();
                     cid->cursid->used_as_freevar = true;
                     auto cdef = new Define(lex, new IntConstant(lex, 0));
                     cdef->tsids.push_back({ cid->cursid, { type_int } });
@@ -826,11 +836,13 @@ struct Parser {
         }
         bool was_predeclaration;
         auto gudt = &StructDecl(sname, is_struct, was_predeclaration);
+        if (was_predeclaration && isprivate != gudt->isprivate)
+            Error("private doesn\'t match pre-declaration");
+        gudt->isprivate = isprivate;
         UDT *udt = nullptr;
         if (Either(T_COLON, T_LT)) {
             // A regular struct declaration
             gudt->is_abstract = is_abstract;
-            gudt->isprivate = isprivate;
             if (IsNext(T_LT)) {
                 if (was_predeclaration)
                     Error("pre-declared type cannot be made generic afterwards");
@@ -898,9 +910,20 @@ struct Parser {
                                 if (value.empty()) {
                                     ++serializable_id_last;
                                 } else {
-                                    serializable_id_last = parse_int<int>(value);
-                                    if (serializable_id_last < 0 || serializable_id_last > 0x10000)
+                                    // An attribute value is kept as written, and may be any
+                                    // kind of constant, or a name.
+                                    auto hex = value.size() > 2 && value[0] == '0' &&
+                                               (value[1] == 'x' || value[1] == 'X');
+                                    std::errc ec;
+                                    auto id = parse_int<int>(hex ? value.substr(2) : value,
+                                                             hex ? 16 : 10, &ec);
+                                    if (ec != std::errc())
+                                        Error("serializable attribute value must be an integer,"
+                                              " found ", Q(value));
+                                    else if (id < 0 || id > 0x10000)
                                         Error("serializable attribute value out of range");
+                                    else
+                                        serializable_id_last = id;
                                 }
                                 udt->serializable_id = serializable_id_last;
                             }
@@ -973,19 +996,13 @@ struct Parser {
     void FinishTypeDecl(GUDT *gudt, UDT *udt, const Line &line, Block *parent_list) {
         gudt->unspecialized.specializers.clear();
         for (auto &g : gudt->generics) {
-            auto type = g.type.Null()
-                ? &g.tv->thistype
-                : g.type;
-            gudt->unspecialized.specializers.push_back(&*type);
-            g.type = type;
+            g.type = &g.tv->thistype;
+            gudt->unspecialized.specializers.push_back(&*g.type);
         }
         if (udt && !gudt->predeclaration) {
-            for (auto &g : gudt->generics) {
-                auto type =
-                    g.type.Null() ? &g.tv->thistype : g.type;
-                assert(!st.IsGeneric({ type }));
-                udt->bound_generics.push_back(type);
-            }
+            // Only a type without generics has its specialization made here, so there are
+            // none to bind for it.
+            assert(!gudt->IsGeneric());
             st.ResolveFields(*udt, lex);
             parent_list->Add(new UDTRef(line, udt));
         }
@@ -998,6 +1015,8 @@ struct Parser {
                                     bool is_abstract) {
         bool was_predeclaration;
         auto gudt = &StructDecl(sname, is_struct, was_predeclaration);
+        if (was_predeclaration && isprivate != gudt->isprivate)
+            Error("private doesn\'t match pre-declaration");
         gudt->is_abstract = is_abstract;
         gudt->isprivate = isprivate;
         return { gudt, SingleSpecialization(gudt, sname, was_predeclaration) };
@@ -1324,15 +1343,18 @@ struct Parser {
 
     // The type specializers (or generic type names) between < and >, `f` parsing each. The >
     // is an operator to the lexer, which would take a line break after it as continuing the
-    // line.
+    // line, and two of them as a shift. The Expect below is what lexes the token after the >,
+    // which for a list nested in another (`A<B<C<int>>>`) is still inside that one, so the
+    // lexer goes back to how the list around this one had it.
     template<typename F> void ParseSpecializerList(F f) {
         lex.MarkPrevious(TR_GENERIC);
+        auto outer = lex.allow_shift_right;
         lex.allow_shift_right = false;
         for (;;) {
             f();
             if (lex.token == T_GT || !ListSep(T_COMMA, T_GT)) break;
         }
-        lex.allow_shift_right = true;
+        lex.allow_shift_right = outer;
         lex.OverrideCont(false);
         lex.Mark(TR_GENERIC);
         Expect(T_GT);
@@ -1383,6 +1405,25 @@ struct Parser {
                 dest = type_string;
                 lex.Next();
                 break;
+            case T_TYPEIDTYPE: {
+                // By itself, the typeid of any type, which is what the builtins taking one
+                // accept, but which no longer says the type it is of. As `typeid<T>`, that of
+                // T, or of a subclass of it, see `typeof`.
+                lex.Next();
+                if (!IsNext(T_LT)) {
+                    dest = type_typeid;
+                    break;
+                }
+                T of;
+                int n = 0;
+                ParseSpecializerList([&]() {
+                    auto t = ParseType<T>(false, nullptr, allow_unresolved);
+                    if (!n++) of = t;
+                });
+                if (n != 1) Error(Q("typeid"), " takes a single type");
+                dest = st.Wrap(of, V_TYPEID);
+                break;
+            }
             case T_RESOURCE: {
                 lex.Next();
                 lex.Mark(TR_GENERIC);

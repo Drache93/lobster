@@ -30,31 +30,51 @@ struct CodeGenTypeTable : virtual CodeGenBase {
 
     CodeGenTypeTable() {}
 
+    // Where in the type table the entries from `begin` to `end` are, which go at its end the
+    // first time they are asked for, `lookup` remembering where by `key`. Only for what comes
+    // after the types the table starts with, since offset 0 is what says it is not there yet.
+    template<typename M, typename K, typename I>
+    type_elem_t Intern(M &lookup, const K &key, I begin, I end) {
+        auto &it = lookup[key];
+        if (!it) {
+            it = (type_elem_t)type_table.size();
+            type_table.insert(type_table.end(), begin, end);
+        }
+        return it;
+    }
+
     type_elem_t PushDefaultValue(ValueType vt, VTValue val) {
+        // Either is its 64 bits as the entries they take.
         switch (vt) {
             case V_INT: {
                 auto iv = val.i;
-                auto &it = default_ints_lookup[iv];
-                if (!it) {
-                    it = (type_elem_t)type_table.size();
-                    type_table.insert(type_table.end(), (type_elem_t *)&iv,
-                                      (type_elem_t *)(&iv + 1));
-                }
-                return it;
+                return Intern(default_ints_lookup, iv, (type_elem_t *)&iv,
+                              (type_elem_t *)(&iv + 1));
             }
             case V_FLOAT: {
                 auto fv = val.f;
-                auto &it = default_floats_lookup[fv];
-                if (!it) {
-                    it = (type_elem_t)type_table.size();
-                    type_table.insert(type_table.end(), (type_elem_t *)&fv,
-                                      (type_elem_t *)(&fv + 1));
-                }
-                return it;
+                return Intern(default_floats_lookup, fv, (type_elem_t *)&fv,
+                              (type_elem_t *)(&fv + 1));
             }
             default:
                 return (type_elem_t)0;
         }
+    }
+
+    // The constant a field default is, which for a typeid is only known once its type has a
+    // place in the type table. Defaults are kept as they were written (see
+    // EnsureUDTChecked), so that is only known for the typeid of a type named in it that
+    // does not depend on the type variables of a generic type.
+    ValueType DefaultConstVal(const Node *n, VTValue &val) {
+        if (auto to = Is<TypeOf>(n)) {
+            auto ta = Is<TypeAnnotation>(to->child);
+            if (!ta) return V_VOID;
+            TypeRef type = ta->giventype->Resolved();
+            if (!type->IsConcrete()) return V_VOID;
+            val = VTValue((int64_t)GetTypeTableOffset(type));
+            return V_INT;
+        }
+        return n->ConstVal(nullptr, val);
     }
 
     type_elem_t PushDefaultValues(const SField &sfield) {
@@ -68,7 +88,7 @@ struct CodeGenTypeTable : virtual CodeGenBase {
         if (cons) {
             vector<pair<ValueType, VTValue>> vals;
             for (auto n : cons->children) {
-                auto vt = n->ConstVal(nullptr, val);
+                auto vt = DefaultConstVal(n, val);
                 if (vt == V_INT || vt == V_FLOAT) {
                     vals.push_back({ vt, val });
                 } else {
@@ -112,14 +132,9 @@ struct CodeGenTypeTable : virtual CodeGenBase {
             for (auto [s, word] : enumerate(words)) {
                 if (shared[s]) idxs[s] = PushDefaultValue(V_INT, VTValue((int64_t)word));
             }
-            auto &it = default_aggregate_lookup[idxs];
-            if (!it) {
-                it = (type_elem_t)type_table.size();
-                type_table.insert(type_table.end(), idxs.begin(), idxs.end());
-            }
-            return it;
+            return Intern(default_aggregate_lookup, idxs, idxs.begin(), idxs.end());
         }
-        auto vt = dv->ConstVal(nullptr, val);
+        auto vt = DefaultConstVal(dv, val);
         return PushDefaultValue(vt, val);
     }
 
@@ -140,12 +155,7 @@ struct CodeGenTypeTable : virtual CodeGenBase {
             entries.push_back((type_elem_t)sfield->bitoff);
             entries.push_back((type_elem_t)sfield->bits);
         }
-        auto &it = packed_fields_lookup[entries];
-        if (!it) {
-            it = (type_elem_t)type_table.size();
-            type_table.insert(type_table.end(), entries.begin(), entries.end());
-        }
-        return it;
+        return Intern(packed_fields_lookup, entries, entries.begin(), entries.end());
     }
 
     // The entry of a slot that holds fields in part of itself (see TIField::packed): an int
@@ -339,9 +349,8 @@ struct CodeGenTypeTable : virtual CodeGenBase {
                 return typeinfo;
             }
             case V_TYPEID:
-                // These are not strongly typed at runtime.
-                // TODO: could change this into an opaque enum type? Could even generate the enum?
-                return TYPE_ELEM_INT;
+                tt.push_back((type_elem_t)TYPEID_ENUMIDX);
+                break;
             case V_VAR:
             case V_UNDEFINED:
                 // This happens for values/types that are never accessed, common case are

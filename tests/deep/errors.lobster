@@ -23,6 +23,11 @@ def errors_tests():
     let ok, okerr = compile_run_code("return 1 + 2", [])
     test_eq(okerr, nil)
     test_eq(ok, "3")
+    // The empty string is a program as well, not the absence of one (which would have the
+    // name it goes by loaded as a file).
+    let emptyret, emptyerr = compile_run_code("", [])
+    test_eq(emptyerr, nil)
+    test_eq(emptyret, "0")
     // The second argument becomes the program's command_line_arguments.
     let argret, argerr = compile_run_code(
         "return concat_string(command_line_arguments(), \"-\")", [ "a", "b" ])
@@ -194,6 +199,13 @@ def errors_tests():
 
     // Flow-sensitivity: dereferencing a possibly-nil value.
     expect_error("def f(s:string?) -> int: return s.length\nreturn f(nil)", "error")
+    // A value two cases of a switch both test, also when either is a range.
+    expect_error("let x = 5\nlet r = switch x:\n    case 1: 1\n    case 1: 2\n    default: 3\nreturn r",
+                 "integer value used twice in switch: 1")
+    expect_error("let x = 5\nlet r = switch x:\n    case 1..5: 1\n    case 3..7: 2\n    default: 3\nreturn r",
+                 "integer value used twice in switch: 3")
+    expect_error("let x = 5\nlet r = switch x:\n    case 0..9223372036854775807: 1\n    case 7: 2\n" +
+                 "    default: 3\nreturn r", "integer value used twice in switch: 7")
     // Exhaustive switch on enums enforced at compile time.
     expect_error("enum e:\n    e_a\n    e_b\nlet v = e_a\nlet r = switch v:\n    case e_a: 1\nreturn r", "not tested in switch")
     // `out_of_range` handles values the enum doesn't declare, so unlike `default` it does not
@@ -224,6 +236,7 @@ def errors_tests():
     // Literals that don't fit in 64 bits are lexer errors.
     expect_error("return 9223372036854775808", "int constant overflow")
     expect_error("return 0x10000000000000000", "hex constant overflow")
+    expect_error("return 0x", "hex constant has no digits")
     // Exponents require a "." in the literal; 1e5 lexes as 1 then e5.
     expect_error("return 1e5", "found `e5`")
     // Strings are immutable: indexed writes don't compile.
@@ -348,9 +361,25 @@ def errors_tests():
     expect_error("continue\nreturn 1", "must occur inside")
     // Assigning the wrong type to a typed field.
     expect_error("class C:\n    x:int\nlet c = C \{ 1 \}\nc.x = \"s\"\nreturn c.x", "error")
-    // typeid comparison is type checked: comparing typeids of different static
-    // types is a type error.
-    expect_error("return typeof int == typeof float", "requires type")
+    // A `typeid` holds the typeid of any type, but goes no further than that.
+    expect_error("let t:typeid = typeof int\nvar u = typeof float\nu = t\nreturn u",
+                 "requires type `typeid<float>`, got `typeid`")
+    expect_error("let t:typeid = 1\nreturn t", "requires type `typeid`, got `int`")
+    expect_error("let t:typeid? = nil\nreturn t", "value types can\'t be made nilable")
+    // A `typeid<T>` holds that of T, or of a subclass of T, and nothing else.
+    let tidclasses = "class B:\n    a = 1\nclass S : B\n    b = 2\nclass O:\n    c = 3\n"
+    expect_error(tidclasses + "let t:typeid<B> = typeof O\nreturn t",
+                 "requires type `typeid<B>`, got `typeid<O>`")
+    expect_error(tidclasses + "let b:typeid<B> = typeof B\nlet t:typeid<S> = b\nreturn t",
+                 "requires type `typeid<S>`, got `typeid<B>`")
+    expect_error("let t:typeid<[float]> = typeof [int]\nreturn t",
+                 "requires type `typeid<[float]>`, got `typeid<[int]>`")
+    // Where it could be added to, a vector of them only holds those of the exact type.
+    expect_error(tidclasses + "def f(v:[typeid<B>]): v.push(typeof B)\nlet v = [ typeof S ]\n" +
+                 "f(v)\nreturn v", "requires type `[typeid<B>]`, got `[typeid<S>]`")
+    expect_error("def f(v:[typeid]): v.push(typeof int)\nlet v = [ typeof float ]\nf(v)\n" +
+                 "return v", "requires type `[typeid]`, got `[typeid<float>]`")
+    expect_error("let t:typeid<int, float> = typeof int\nreturn t", "takes a single type")
 
     // Declaring a variable or function with the same name as a namespace (or
     // declaring a namespace over an existing declaration) is an error, since
@@ -390,5 +419,19 @@ def errors_tests():
         "return n.value + (assert n.next).value + (W \{\}).inner.value", [])
     test_eq(rerr, nil)
     test_eq(rret, "3")
+
+    // Compile-time constant `is` tests and unused expression statements still
+    // evaluate subexpressions that may trap at runtime.
+    expect_error("var z = 0\nz = 0\nreturn (1 / z) is int", "division by zero")
+    expect_error("let v = [ 1 ]\nreturn v[5] is int", "out of range")
+    expect_error("return (assert false) is bool", "assertion failed")
+    expect_error("var z = 0\nz = 0\n1 / z\nreturn 1", "division by zero")
+    expect_error("let v = [ 1 ]\nv[5]\nreturn 1", "out of range")
+
+    // Malformed float exponents and out-of-range unicode_to_string codepoints.
+    expect_error("return 1.5e+", "float exponent has no digits")
+    expect_error("return 1.5e", "float exponent has no digits")
+    expect_error("return unicode_to_string([ -1 ])", "character value out of range")
+    expect_error("return unicode_to_string([ 0x80000000 ])", "character value out of range")
 
 errors_tests()

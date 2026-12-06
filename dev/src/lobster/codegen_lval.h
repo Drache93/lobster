@@ -360,13 +360,13 @@ struct CodeGenLval : virtual CodeGenBase {
     }
 
     // Pushes the element, or with `struct_elem_sub` given, just the field of that type at
-    // that offset in it.
+    // that offset in it. Always performs the runtime bounds check even when `retval == 0`.
     void GenPushIndex(size_t retval, Node *object, Node *index, TypeRef struct_elem_sub = nullptr,
                       int struct_elem_sub_offset = -1) {
-        Gen(object, retval);
-        Gen(index, retval);
-        if (!retval) return;
+        Gen(object, 1);
+        Gen(index, 1);
         TakeTemp(2, true);
+        int outw = 1;
         switch (object->exptype->t) {
             case V_VECTOR: {
                 // An int index is a single level, a struct one a level per component.
@@ -376,6 +376,7 @@ struct CodeGenLval : virtual CodeGenBase {
                 // Either the whole element or just the part of it asked for.
                 auto subtype = struct_elem_sub.Null() ? etype : struct_elem_sub;
                 auto suboffset = struct_elem_sub.Null() ? 0 : struct_elem_sub_offset;
+                outw = ValWidth(subtype);
                 if (levels == 1) GenPushIdx(false, etype, subtype, suboffset);
                 else GenPushIdxNested(levels, etype, subtype, suboffset);
                 break;
@@ -391,6 +392,7 @@ struct CodeGenLval : virtual CodeGenBase {
             default:
                 assert(false);
         }
+        if (!retval) TrackUseDef(outw, 0);
     }
 
     void Generate(const Indexing &node, size_t retval) {
@@ -1047,58 +1049,6 @@ struct CodeGenLval : virtual CodeGenBase {
             return;
         }
         GenAssign(node.left, LV_IADD, retval, node.right, 1, false);
-    }
-
-    void Generate(const MinusEq &node, size_t retval) {
-        GenAssign(node.left, LV_ISUB, retval, node.right, 1, false);
-    }
-
-    void Generate(const MultiplyEq &node, size_t retval) {
-        GenAssign(node.left, LV_IMUL, retval, node.right, 1, false);
-    }
-
-    void Generate(const DivideEq &node, size_t retval) {
-        GenAssign(node.left, LV_IDIV, retval, node.right, 1, false);
-    }
-
-    void Generate(const ModEq &node, size_t retval) {
-        GenAssign(node.left, LV_IMOD, retval, node.right, 1, false);
-    }
-
-    void Generate(const AndEq &node, size_t retval) {
-        GenAssign(node.left, LV_BINAND, retval, node.right, 1, false);
-    }
-
-    void Generate(const OrEq &node, size_t retval) {
-        GenAssign(node.left, LV_BINOR, retval, node.right, 1, false);
-    }
-
-    void Generate(const XorEq &node, size_t retval) {
-        GenAssign(node.left, LV_XOR, retval, node.right, 1, false);
-    }
-
-    void Generate(const ShiftLeftEq &node, size_t retval) {
-        GenAssign(node.left, LV_ASL, retval, node.right, 1, false);
-    }
-
-    void Generate(const ShiftRightEq &node, size_t retval) {
-        GenAssign(node.left, LV_ASR, retval, node.right, 1, false);
-    }
-
-    void Generate(const PostDecr &node, size_t retval) {
-        GenAssign(node.child, LV_IMM, retval, nullptr, 0, true);
-    }
-
-    void Generate(const PostIncr &node, size_t retval) {
-        GenAssign(node.child, LV_IPP, retval, nullptr, 0, true);
-    }
-
-    void Generate(const PreDecr &node, size_t retval) {
-        GenAssign(node.child, LV_IMM, retval, nullptr, 0, false);
-    }
-
-    void Generate(const PreIncr &node, size_t retval) {
-        GenAssign(node.child, LV_IPP, retval, nullptr, 0, false);
     }
 
     // Jump over the initializer of a member or static that has already run this frame. The

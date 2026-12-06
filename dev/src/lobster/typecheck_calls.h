@@ -25,22 +25,6 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
 
     TypeCheckCalls() {}
 
-    // The signature an overload was declared with. Unlike Signature() this uses
-    // the given types, so it is also usable before it has been typechecked.
-    string DeclSignature(const Overload &ov) {
-        string r = ov.sf->parent->name;
-        r += "(";
-        for (auto [i, arg] : enumerate(ov.sf->args)) {
-            UnTypeRef t = ov.givenargs[i];
-            // An arg without a declared type got an implicit generic, which is
-            // not something the user wrote, so don't show it as its type.
-            if (t->t == V_TYPEVAR && !ov.sf->explicit_generics) t = type_any;
-            FormatArg(r, arg.sid->id->name, i, t);
-        }
-        r += ")";
-        return r;
-    }
-
     // For errors in or about the default value of argument `i` of `f`, which `call` left out:
     // what the call gets is a clone of the one written in the declaration, so they are
     // reported on the declaration's line, which by itself doesn't say what call it was for.
@@ -236,6 +220,12 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
         UnWrapBoth(otype, atype);
         if (otype->t == V_NIL) {
             otype = otype->Element();
+        }
+        if (otype->t == V_TYPEID) {
+            // A `typeid` says nothing about the type its variable would be.
+            if (atype->t == V_TYPEID && atype->sub->t != V_ANY)
+                BindTypeVar({ otype->sub }, atype->sub, generics, parent);
+            return;
         }
         if (otype->t == V_TYPEVAR) {
             for (auto &gtv : generics) {
@@ -507,7 +497,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                         auto sdist = DistanceToSpecializedSuper(ov->method_of, sub);
                         if (sdist >= 0 && (!best || bestdist >= sdist)) {
                             if (bestdist == sdist)
-                                ErrorAlways(call_args, "more than implementation of ",
+                                ErrorAlways(call_args, "more than one implementation of ",
                                             Q(f.name), " applies to ", Q(sub->name),
                                             " in dynamic dispatch");
                             best = ov;
@@ -668,7 +658,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
     }
 
     TypeRef TypeCheckCall(SubFunction *&csf, List &call_args, size_t reqret, int &vtable_idx,
-                          vector<UnTypeRef> *specializers, bool super) override {
+                          vector<UnTypeRef> *specializers, bool super) {
         STACK_PROFILE;
         Function &f = *csf->parent;
         vtable_idx = -1;
@@ -758,7 +748,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             // Then see if there's a match if we'd instantiate a generic UDT arg.
             if (matches.empty() && IsUDT(type->t)) {
                 for (auto ov : pickfrom) {
-                    auto &arg = ov->sf->overload->givenargs[argidx];  // Want unresolved type.
+                    auto &arg = ov->givenargs[argidx];
                     if (arg->t == V_UUDT && arg->spec_udt->gudt == &type->udt->g) {
                         matches.push_back(ov);
                     }
@@ -807,7 +797,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             // Then see if there's a match if we'd instantiate a fully generic arg.
             if (matches.empty()) {
                 for (auto ov : pickfrom) {
-                    auto arg = ov->sf->overload->givenargs[argidx];  // Want unresolved type.
+                    auto arg = ov->givenargs[argidx];
                     if (arg->t == V_TYPEVAR) { matches.push_back(ov); }
                 }
             }
@@ -828,8 +818,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                     TypeRef arg;
                     {
                         SymbolTable::BoundTypeVars btv(st, generics);
-                        arg = st.ResolveTypeVars(ov->sf->overload->givenargs[argidx],
-                                                 call_args.line);
+                        arg = st.ResolveTypeVars(ov->givenargs[argidx], call_args.line);
                     }
                     // TODO: Should we instead do ConvertsTo here?
                     if (type->Equal(*arg)) {
@@ -916,7 +905,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             dc->sf = sf;
             return dc;
         } else {
-            auto c = make_unique<Call>(dc->line, sf);
+            auto c = new Call(dc->line, sf);
             c->children.append(dc->children.data(), dc->children.size());
             dc->children.clear();
             c->exptype =
@@ -924,7 +913,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             c->lt = LT_KEEP;
             c->sf = sf;
             delete dc;
-            return c.release();
+            return c;
         }
     }
 
@@ -942,13 +931,13 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
         // builtin wins over both.
         if (node.cand_var && !nf && (!ff || node.cand_var->id->scopelevel >= ff->scopelevel)) {
             if (node.super) ErrorAlways(node, "super must precede function call");
-            // This node stays in the tree until the new one has typechecked, since an error
-            // thrown from that leaves the tree to be deleted with this node in it.
-            unique_ptr<DynCall> dc(new DynCall(node.line, nullptr, node.cand_var));
+            // This node stays in the tree while the new one is typechecked, as it does in the
+            // other cases below: what walks the argument lists it may be in meanwhile (see
+            // CheckLvalBorrowed) still finds it there.
+            auto dc = new DynCall(node.line, nullptr, node.cand_var);
             dc->children = node.children;
             node.children.clear();
-            auto r = TypeCheckDynCall(dc.get(), reqret);
-            dc.release();
+            auto r = TypeCheckDynCall(dc, reqret);
             delete &node;
             return r;
         }
@@ -970,11 +959,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             // in a block that does not contain this call (a different branch of an
             // if, say), and picking it here would make blocks that can never both
             // run share a function.
-            auto encloses_this_call = [&](Overload *decl_scope) {
-                for (auto ov = scopes.back().sf->overload; ov; ov = ov->sf->lexical_parent)
-                    if (ov == decl_scope) return true;
-                return false;
-            };
+            auto this_call = scopes.back().sf->overload;
             bool out_of_block = false;
             auto find_active = [&](string_view fname) -> Function * {
                 auto it = st.functions_by_name.find(fname);
@@ -983,7 +968,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                     for (auto f : it->second) {
                         for (auto ov : f->overloads) {
                             if (ov->sf->lexical_parent != sc.sf->overload) continue;
-                            if (encloses_this_call(ov->sf->lexical_parent)) {
+                            if (this_call->LexicallyInside(ov->sf->lexical_parent)) {
                                 out_of_block = true;
                                 continue;
                             }
@@ -1046,11 +1031,10 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
         };
         auto likely_field_access = fld && node.fromdot && node.noparens;
         if (likely_field_access && udt && udt->g.Has(fld) >= 0) {
-            unique_ptr<Dot> dot(new Dot(fld, node));
+            auto dot = new Dot(fld, node);
             node.children.clear();
             sup_err();
             r = dot->TypeCheck(ASTChecker(), reqret, {});
-            dot.release();
         } else if (likely_field_access && niludt && niludt->g.Has(fld) >= 0) {
             // Specialized error for nil deref, since if we don't, it will try and interpret this as a function call with a nil arg.
             Error(node, "dereferencing nillable type: ", Q(TypeName(type)),
@@ -1098,14 +1082,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             auto find_self_arg = [&](Function *f) -> pair<SymbolTable::WithStackElem *, SubFunction *> {
                 Overload *lex_ov = scopes.back().sf->overload;
                 for (auto &wse : reverse(st.withstack)) {
-                    bool in_lex_scope = false;
-                    for (auto lov = lex_ov; lov; lov = lov->sf->lexical_parent) {
-                        if (lov == wse.sf->overload) {
-                            in_lex_scope = true;
-                            break;
-                        }
-                    }
-                    if (!in_lex_scope || !wse.id) continue;
+                    if (!lex_ov->LexicallyInside(wse.sf->overload) || !wse.id) continue;
                     auto wsf = best_withtype_overload(f, wse.udt_tc);
                     if (wsf) return { &wse, wsf };
                 }
@@ -1119,7 +1096,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                 int udist = 999;
                 SubFunction *bsf = nullptr;
                 for (auto ov : f->overloads) {
-                    auto ti = ov->sf->overload->givenargs[0];
+                    auto ti = ov->givenargs[0];
                     auto dist = IsUDT(ti->t)
                         ? SuperDistance(ti->udt, udt)
                         : ti->t == V_UUDT
@@ -1165,12 +1142,11 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                                   ? true
                                   : sel->f->nargs() == nargs && sel->f->nargs() > nf->args.size());
             if (nf && !prefer_ff) {
-                unique_ptr<NativeCall> nc(new NativeCall(nf, node.line));
+                auto nc = new NativeCall(nf, node.line);
                 nc->children = node.children;
                 node.children.clear();
                 sup_err();
                 r = nc->TypeCheck(ASTChecker(), reqret, {});
-                nc.release();
             } else if (sel) {
                 auto f = sel->f;
                 SubFunction *usf = sel->rsf;
@@ -1197,12 +1173,11 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                 assert(nargs == f->nargs());
                 if (!usf || !usf->overload->method_of || usf->overload->method_of->gsuperclass->t == V_UNDEFINED)
                     sup_err();
-                unique_ptr<Call> fc(new Call(node, usf && usf->parent == f ? usf : f->overloads[0]->sf));
+                auto fc = new Call(node, usf && usf->parent == f ? usf : f->overloads[0]->sf);
                 fc->children = node.children;
                 fc->num_defaults = num_defaults;
                 node.children.clear();
                 r = fc->TypeCheck(ASTChecker(), reqret, {});
-                fc.release();
             } else if (ff) {
                 string err = cat("no version of function ", Q(node.name), " takes ", nargs,
                                  nargs == 1 ? " argument" : " arguments");
@@ -1215,13 +1190,10 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                     Overload *lex_ov = scopes.back().sf->overload;
                     for (auto &wse : reverse(st.withstack)) {
                         if (!wse.id || !wse.udt_tc) continue;
-                        for (auto lov = lex_ov; lov; lov = lov->sf->lexical_parent) {
-                            if (lov != wse.sf->overload) continue;
-                            auto n = Q(wse.udt_tc->name);
-                            if (selftypes.find(n) == string::npos)
-                                append(selftypes, selftypes.empty() ? "" : " or ", n);
-                            break;
-                        }
+                        if (!lex_ov->LexicallyInside(wse.sf->overload)) continue;
+                        auto n = Q(wse.udt_tc->name);
+                        if (selftypes.find(n) == string::npos)
+                            append(selftypes, selftypes.empty() ? "" : " or ", n);
                     }
                     if (!selftypes.empty())
                         err += cat(", or ", nargs + 1, " with ", selftypes,
@@ -1231,7 +1203,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                 ErrorAlways(node, err);
                 return GiveUp(node);
             } else {
-                if (fld && node.fromdot && node.noparens) {
+                if (likely_field_access) {
                     Error(node, "type ", Q(TypeName(type)), " does not have field ", Q(fld->name),
                              DemotionNote(*node.children[0], fld));
                 } else if (checking_dead_code && node.cand_nonlexical) {

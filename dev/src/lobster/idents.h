@@ -171,6 +171,7 @@ struct EnumVal : Named {
     bool isprivate = false;
     int64_t val = 0;
     Enum *e = nullptr;
+    Line line { 0, 0 };
 
     EnumVal(string_view _name, int _idx) : Named(_name, _idx) {}
 };
@@ -470,6 +471,7 @@ bool Type::Equal(const Type &o, bool allow_unresolved) const {
     switch (t) {
         case V_VECTOR:
         case V_NIL:
+        case V_TYPEID:
             return sub->Equal(*o.sub, allow_unresolved);
         case V_UUDT:
             return spec_udt->Equal(*o.spec_udt);
@@ -650,10 +652,10 @@ struct LValContext {
         for (auto f : derefs) if (IsElemField(f)) return true;
         return false;
     }
-    bool DerefsEqual(const LValContext &o) const {
-        if (derefs.size() != o.derefs.size()) return false;
-        for (auto &shf : derefs) if (shf != o.derefs[&shf - &derefs[0]]) return false;
-        return true;
+    // Whether this is the same path as `o`: the same variable, and the same fields from it.
+    bool SamePath(const LValContext &o) const {
+        return sid == o.sid &&
+               std::equal(derefs.begin(), derefs.end(), o.derefs.begin(), o.derefs.end());
     }
     // Whether two derefs can be the same location: the same field, or elements unless both are
     // constant indices that differ.
@@ -783,6 +785,10 @@ struct Overload {
     ~Overload();
 
     int NumSubf();
+    // The first specialization that was typechecked, none if nothing calls it.
+    SubFunction *Typechecked();
+    // Whether this is `outer`, or is declared inside it, however deep.
+    bool LexicallyInside(const Overload *outer) const;
 };
 
 struct SubFunction {
@@ -851,6 +857,16 @@ int Overload::NumSubf() {
     int sum = 0;
     for (auto csf = sf; csf; csf = csf->next) sum++;
     return sum;
+}
+
+SubFunction *Overload::Typechecked() {
+    for (auto csf = sf; csf; csf = csf->next) if (csf->typechecked) return csf;
+    return nullptr;
+}
+
+bool Overload::LexicallyInside(const Overload *outer) const {
+    for (auto ov = this; ov; ov = ov->sf->lexical_parent) if (ov == outer) return true;
+    return false;
 }
 
 struct Function : Named {
@@ -1002,9 +1018,8 @@ struct SymbolTable {
         string_view alias;
         SharedField *fld = nullptr;
         bool SameObject(const WithStackElem &o) const {
-            if (id != o.id || derefs.size() != o.derefs.size()) return false;
-            for (size_t i = 0; i < derefs.size(); i++) if (derefs[i] != o.derefs[i]) return false;
-            return true;
+            return id == o.id &&
+                   std::equal(derefs.begin(), derefs.end(), o.derefs.begin(), o.derefs.end());
         }
         // The object, as an expression that reads it.
         Node *Object(const Line &line) const;
@@ -1358,6 +1373,7 @@ struct SymbolTable {
         ErasePrivate(gudts);
         ErasePrivate(udts);
         ErasePrivate(enums);
+        ErasePrivate(enumvals);
         // Note: can't remove functions here, because final function lookup is in typechecker.
     }
 
@@ -1466,7 +1482,6 @@ struct SymbolTable {
 
     UDT *MakeSpecialization(GUDT &gudt, string_view sname, bool named, bool from_generic) {
         auto st = new UDT(sname, (int)udttable.size(), gudt);
-        st->thistype.udt = st;
         st->unnamed_specialization = !named;
         st->next = gudt.first;
         gudt.first = st;
@@ -1726,6 +1741,7 @@ struct SymbolTable {
 
     bool IsGeneric(UnTypeRef type) {
         auto u = type->UnWrapAll();
+        if (u->t == V_TYPEID) return IsGeneric(u->sub);
         return u->t == V_TYPEVAR ||
                (u->t == V_UUDT && u->spec_udt->IsGeneric());
     }
@@ -1763,9 +1779,10 @@ struct SymbolTable {
     TypeRef ResolveTypeVars(UnTypeRef type, const Line &errl) {
         switch (type->t) {
             case V_NIL:
-            case V_VECTOR: {
-                auto nt = ResolveTypeVars({ type->Element() }, errl);
-                if (&*nt != &*type->Element()) {
+            case V_VECTOR:
+            case V_TYPEID: {
+                auto nt = ResolveTypeVars({ type->sub }, errl);
+                if (&*nt != &*type->sub) {
                     return Wrap(nt, type->t, &errl);
                 }
                 return &*type;
@@ -1773,7 +1790,7 @@ struct SymbolTable {
             case V_TUPLE: {
                 vector<TypeRef> types;
                 bool same = true;
-                for (auto [i, te] : enumerate(*type->tup)) {
+                for (auto &te : *type->tup) {
                     auto tr = ResolveTypeVars({ te.type }, errl);
                     types.push_back(tr);
                     if (!tr->Equal(*te.type)) same = false;
@@ -1850,7 +1867,9 @@ struct SymbolTable {
                 break;
             }
             if (IsStruct(ftype->t)) {
-                if (rec == 16) {  // We only for self-referential in the TypeChecker :(
+                // A member of an abstract struct family has hidden/type slots (see below),
+                // and a pre-declared struct has no fields yet.
+                if (rec == 16 || ftype->udt->family_root || ftype->udt->sfields.empty()) {
                     sametype = type_undefined;
                     break;
                 }
@@ -1866,6 +1885,17 @@ struct SymbolTable {
             }
         }
         return slot;
+    }
+
+    void UpdateUDTSameType(UDT &udt) {
+        udt.sametype = type_undefined;
+        // NOTE: all users of sametype will only act on it if it is numeric, since
+        // otherwise it would allow a scalar field to become any without boxing.
+        // A member of an abstract struct family is never numeric: its layout has slots
+        // that are not its fields.
+        if (udt.sfields.size() >= 1 && !udt.family_root) {
+            CheckUDTSameTypeRec(udt, udt.sametype, 0, 0);
+        }
     }
 
     void ResolveFields(UDT &udt, const Line &errl) {
@@ -1910,13 +1940,7 @@ struct SymbolTable {
             }
         }
         udt.family_root = FamilyRootOf(&udt);
-        // NOTE: all users of sametype will only act on it if it is numeric, since
-        // otherwise it would a scalar field to become any without boxing.
-        // A member of an abstract struct family is never numeric: its layout has slots
-        // that are not its fields.
-        if (udt.sfields.size() >= 1 && !udt.family_root) {
-            CheckUDTSameTypeRec(udt, udt.sametype, 0, 0);
-        }
+        UpdateUDTSameType(udt);
         // Update the type to the correct struct type.
         if (udt.g.is_struct) {
             // A member of an abstract struct family is a struct of references if any member
@@ -2294,6 +2318,24 @@ inline string Signature(const SubFunction &sf, int depth = 0) {
     return r;
 }
 
+// The signature an overload was declared with. Unlike Signature() this uses the given types,
+// so it is also usable before it has been typechecked.
+inline string DeclSignature(const Overload &ov) {
+    string r = ov.sf->parent->name;
+    r += "(";
+    for (auto [i, arg] : enumerate(ov.sf->args)) {
+        UnTypeRef t = ov.givenargs[i];
+        // An arg without a declared type got an implicit generic, which is
+        // not something the user wrote, so don't show it as its type.
+        if (t->t == V_TYPEVAR && !ov.sf->explicit_generics) t = type_any;
+        FormatArg(r, arg.sid->id->name, i, t);
+    }
+    r += ")";
+    auto &rt = ov.sf->returngiventype;
+    if (!rt.Null() && rt->t != V_VOID) r += " -> " + TypeName(rt);
+    return r;
+}
+
 // Declared in compiler.h, so that the files outside the compiler can name a type too.
 string TypeName(UnTypeRef type, bool tuple_brackets, int depth) {
     // A type name followed by its type arguments, when it has any.
@@ -2354,7 +2396,10 @@ string TypeName(UnTypeRef type, bool tuple_brackets, int depth) {
         case V_INT:
             return type->e ? type->e->name : "int";
         case V_TYPEID:
-            return "typeid(" + TypeName(type->sub, true, depth) + ")";
+            // What `typeid` names is the typeid of any type, what `typeof T` gives that of T.
+            return type->sub->t == V_ANY
+                ? "typeid"
+                : "typeid<" + TypeName(type->sub, true, depth) + ">";
         case V_TYPEVAR:
             return string(type->tv->name);
         case V_RESOURCE:

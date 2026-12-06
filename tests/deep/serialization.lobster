@@ -29,6 +29,14 @@ class DSerDefaults:
     dc = int2 { 3, 4 }
     dd = "x"
 
+class DSerTypeIds:
+    n = 1
+    t:typeid = typeof DSerAll
+    u = typeof [int]
+
+class DSerTypeIdNoDefault:
+    t:typeid
+
 def serialization_tests():
     suite("serialization")
 
@@ -171,5 +179,68 @@ def serialization_tests():
     let lbad, lbaderr = lobster_binary_to_value(typeof [int], "not lobster binary")
     test_true(lbad == nil)
     test_true(lbaderr and lbaderr.length)
+
+    // A typeid is written as the int it is at run time, but never read back, since that is
+    // an offset into the type table of this build only, which a typeid argument of a builtin
+    // is trusted to be.
+    let tids = [ typeof DSerAll ]
+    let tidstr = "{tids}"
+    let ptid, ptiderr = parse_data(typeof tids, tidstr)
+    test_true(ptid == nil)
+    test_true(ptiderr and ptiderr.find_string("cannot read a typeid") >= 0)
+    let ftid, ftiderr = flexbuffers_binary_to_value(typeof tids, flexbuffers_value_to_binary(tids))
+    test_true(ftid == nil)
+    test_true(ftiderr and ftiderr.find_string("cannot read a typeid") >= 0)
+    let ltid, ltiderr = lobster_binary_to_value(typeof tids, lobster_value_to_binary(tids))
+    test_true(ltid == nil)
+    test_true(ltiderr and ltiderr.find_string("cannot read a typeid") >= 0)
+    // An empty vector of them has none to read.
+    let pnotid, pnotiderr = parse_data(typeof tids, "[]")
+    test_eq(pnotiderr, nil)
+    test_eq((assert pnotid).length, 0)
+    // Nor does data that leaves out typeid fields, which get their defaults.
+    let ptd, ptderr = parse_data(typeof DSerTypeIds, "DSerTypeIds \{ 2 \}")
+    test_eq(ptderr, nil)
+    let ptdv = assert ptd
+    test_eq(ptdv.n, 2)
+    test_true(ptdv.t == typeof DSerAll)
+    test_true(ptdv.u == typeof [int])
+    // Unlike other scalars, one without a default is not 0, since that is the typeid of int.
+    let ptn, ptnerr = parse_data(typeof DSerTypeIdNoDefault, "DSerTypeIdNoDefault \{\}")
+    test_true(ptn == nil)
+    test_true(ptnerr and ptnerr.find_string("no default value") >= 0)
+    // Which flexbuffers does for them, like for any scalar field that has its default.
+    let tdflex = flexbuffers_value_to_binary(DSerTypeIds { n: 3 })
+    let ftd, ftderr = flexbuffers_binary_to_value(typeof DSerTypeIds, tdflex)
+    test_eq(ftderr, nil)
+    test_true((assert ftd).t == typeof DSerAll)
+    let tdflex2 = flexbuffers_value_to_binary(DSerTypeIds { t: typeof DSerBase })
+    let ftd2, ftd2err = flexbuffers_binary_to_value(typeof DSerTypeIds, tdflex2)
+    test_true(ftd2 == nil)
+    test_true(ftd2err and ftd2err.find_string("t: cannot read a typeid") >= 0)
+
+    // A `typeid<T>` may be that of a subclass of T, which then is what gets read, also from
+    // data that doesn't say what class it is, as a value of T.
+    let kinds:[typeid<DSerBase>] = [ typeof DSerBase, typeof DSerSub ]
+    let kflex, kjerr = flexbuffers_json_to_binary("\{ a: 1, b: 2 \}")
+    test_eq(kjerr, nil)
+    let kbase, kbaseerr = flexbuffers_binary_to_value(kinds[0], kflex)
+    test_eq(kbaseerr, nil)
+    test_true(equal(kbase, DSerBase { 1 }))
+    let ksub, ksuberr = flexbuffers_binary_to_value(kinds[1], kflex)
+    test_eq(ksuberr, nil)
+    test_true(ksub is DSerSub)
+    test_true(equal(ksub, DSerSub { 1, 2 }))
+    let ptsub, ptsuberr = parse_data(kinds[1], "DSerSub \{ 3, 4 \}")
+    test_eq(ptsuberr, nil)
+    test_true(equal(ptsub, DSerSub { 3, 4 }))
+    let ltsub, ltsuberr = lobster_binary_to_value(kinds[1], lobster_value_to_binary(DSerSub { 5, 6 }))
+    test_eq(ltsuberr, nil)
+    test_true(equal(ltsub, DSerSub { 5, 6 }))
+    // Data that says it is of a class that is not (a subclass of) the one the typeid is of is
+    // still an error, even when it is of T.
+    let ptbase, ptbaseerr = parse_data(kinds[1], "DSerBase \{ 3 \}")
+    test_true(ptbase == nil)
+    test_true(ptbaseerr and ptbaseerr.find_string("DSerSub required") >= 0)
 
 serialization_tests()

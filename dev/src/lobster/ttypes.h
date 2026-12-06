@@ -81,7 +81,6 @@ namespace lobster {
     TOK(T_RIGHTBRACKET, "]") \
     TOK(T_LEFTCURLY, "{") \
     TOK(T_RIGHTCURLY, "}") \
-    TOK(T_AT, "@") \
     TOK(T_QUESTIONMARK, "?") \
     TOK(T_COMMA, ",") \
     TOK(T_COLON, ":") \
@@ -93,6 +92,7 @@ namespace lobster {
     TOK(T_STRTYPE, "string") \
     TOK(T_ANYTYPE, "any") \
     TOK(T_VOIDTYPE, "void") \
+    TOK(T_TYPEIDTYPE, "typeid") \
     TOK(T_FROM, "from") \
     TOK(T_PROGRAM, "program") \
     TOK(T_PRIVATE, "private") \

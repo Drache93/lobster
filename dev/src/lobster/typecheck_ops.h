@@ -47,7 +47,7 @@ struct TypeCheckOps : virtual TypeCheckLocations {
             return nullptr;
         if (IsStruct(type->t) && type->udt->sametype->Numeric())
             return nullptr;
-        if (MathCheckVector(type, n.left, n.right)) {
+        if (MathCheckVector(type, n.left, n.right, !typechangeallowed)) {
             unionchecked = true;
             return nullptr;
         }
@@ -101,8 +101,8 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return Union(ltype, rtype, "lhs", "rhs", CF_COERCIONS, nullptr);
     }
 
-    Node *TypeCheckMathOp(BinOp &n) {
-        if (auto nn = OperatorOverload(n)) return nn;
+    Node *TypeCheckMathOp(BinOp &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
         TT(n.right, 1, LT_BORROW);
         n.exptype = MathOperandType(n);
         bool unionchecked = false;
@@ -114,20 +114,39 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return &n;
     }
 
-    Node *TypeCheckMathOpEqBit(BinOp &n) {
-        auto nn = TypeCheckBitOp(n);
-        if (&n == nn) CheckLval(n.left);
-        return nn;
+    Node *TypeCheckMathOpEqBit(BinOp &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
+        if (auto idr = Is<IdentRef>(n.left)) FlipSpeculative(idr->sid);
+        DecBorrowers(n.left->lt, n);
+        TT(n.right, 1, LT_BORROW);
+        CheckLval(n.left);
+        auto ltype = n.left->exptype;
+        auto is_shift = Is<ShiftLeftEq>(&n) || Is<ShiftRightEq>(&n);
+        if (ltype->t == V_INT && (!ltype->e || (ltype->e->flags && !is_shift))) {
+            n.exptype = ltype;
+            SubType(n.right, ltype, "right", n);
+        } else {
+            RequiresError(is_shift ? "int" : "int/enum_flags", ltype, n, "left", "", n.left);
+            n.exptype = type_error;
+        }
+        assert(!Is<IdentRef>(n.left) || LifetimeType(Is<IdentRef>(n.left)->sid->lt) != LT_BORROW);
+        DecBorrowers(n.right->lt, n);
+        n.lt = PushBorrow(n.left);
+        return &n;
     }
 
-    Node *TypeCheckMathOpEq(BinOp &n) {
-        if (auto nn = OperatorOverload(n)) return nn;
+    Node *TypeCheckMathOpEq(BinOp &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
         if (auto idr = Is<IdentRef>(n.left)) FlipSpeculative(idr->sid);
         DecBorrowers(n.left->lt, n);
         TT(n.right, 1, LT_BORROW);
         CheckLval(n.left);
         n.exptype = n.left->exptype;
-        if (!MathCheckVector(n.exptype, n.left, n.right)) {
+        if (n.exptype->IsEnum()) {
+            RequiresError(Is<PlusEq>(&n) ? "int/float/string/struct" : "int/float/struct",
+                          n.exptype, n, "left", "", n.left);
+            n.exptype = type_error;
+        } else if (!MathCheckVector(n.exptype, n.left, n.right, true)) {
             bool unionchecked = false;
             MathError(n.exptype, n, unionchecked, false);
             if (!unionchecked) SubType(n.right, n.exptype, "right", n);
@@ -142,16 +161,17 @@ struct TypeCheckOps : virtual TypeCheckLocations {
     }
 
     void StructCompResult(BinOp &n, TypeRef u) {
-        auto nfields = u->udt->sfields.size();
-        n.exptype = st.GetVectorType(V_INT, 0, (int)nfields);
+        EnsureUDTChecked(*u->udt, n);
+        auto nslots = u->udt->numslots;
+        n.exptype = st.GetVectorType(V_INT, 0, nslots);
         if (n.exptype.Null()) {
             n.exptype = type_error;
-            Error(n, "no suitable struct of int type of size ", nfields, " known");
+            Error(n, "no suitable struct of int type of size ", nslots, " known");
         }
     }
 
-    Node *TypeCheckComp(BinOp &n) {
-        if (auto nn = OperatorOverload(n)) return nn;
+    Node *TypeCheckComp(BinOp &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
         TT(n.right, 1, LT_BORROW);
         n.exptype = &st.default_bool_type->thistype;
         auto u = MathOperandType(n);
@@ -188,14 +208,13 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return &n;
     }
 
-    Node *TypeCheckBitOp(BinOp &n) {
-        if (auto nn = OperatorOverload(n)) return nn;
+    Node *TypeCheckBitOp(BinOp &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
         TT(n.right, 1, LT_BORROW);
         auto u = Union(n.left->exptype, n.right->exptype, "lhs", "rhs", CF_COERCIONS, nullptr);
         // Enum operands take part as ints; only `& | ^` on two values of the same enum_flags
         // type keep that type.
-        auto is_shift = Is<ShiftLeft>(&n) || Is<ShiftRight>(&n) || Is<ShiftLeftEq>(&n) ||
-                        Is<ShiftRightEq>(&n);
+        auto is_shift = Is<ShiftLeft>(&n) || Is<ShiftRight>(&n);
         if (u->t != V_INT || (u->e && (!u->e->flags || is_shift))) u = type_int;
         SubTypeLR(u, n);
         n.exptype = u;
@@ -205,102 +224,18 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return &n;
     }
 
-    Node *TypeCheckPlusPlus(Unary &n) {
-        if (auto nn = OperatorOverload(n)) return nn;
+    Node *TypeCheckPlusPlus(Unary &n, size_t reqret) {
+        if (auto nn = OperatorOverload(n, reqret)) return nn;
         CheckLval(n.child);
         n.exptype = n.child->exptype;
-        if (!n.exptype->Numeric())
-            RequiresError("numeric", n.exptype, n);
+        if (!n.exptype->Numeric() || n.exptype->IsEnum())
+            RequiresError("int/float", n.exptype, n);
         n.lt = n.child->lt;
         return &n;
     }
 
-    Node *Check(Plus &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOp(node);
-    }
-
-    Node *Check(Minus &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOp(node);
-    }
-
-    Node *Check(Multiply &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOp(node);
-    }
-
-    Node *Check(Divide &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOp(node);
-    }
-
-    Node *Check(Mod &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOp(node);
-    }
-
-    Node *Check(PlusEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEq(node);
-    }
-
-    Node *Check(MultiplyEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEq(node);
-    }
-
-    Node *Check(MinusEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEq(node);
-    }
-
-    Node *Check(DivideEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEq(node);
-    }
-
-    Node *Check(ModEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEq(node);
-    }
-
-    Node *Check(AndEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEqBit(node);
-    }
-
-    Node *Check(OrEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEqBit(node);
-    }
-
-    Node *Check(XorEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEqBit(node);
-    }
-
-    Node *Check(ShiftLeftEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEqBit(node);
-    }
-
-    Node *Check(ShiftRightEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckMathOpEqBit(node);
-    }
-
-    Node *Check(NotEqual &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(Equal &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(GreaterThanEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(LessThanEq &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(GreaterThan &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(LessThan &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckComp(node);
-    }
-
-    Node *Check(Not &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node)) return nn;
+    Node *Check(Not &node, size_t reqret, TypeRef /*parent_bound*/) {
+        if (auto nn = OperatorOverload(node, reqret)) return nn;
         DecBorrowers(node.child->lt, node);
         NoStruct(*node.child, "not");
         node.exptype = &st.default_bool_type->thistype;
@@ -308,28 +243,8 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return &node;
     }
 
-    Node *Check(BitAnd &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckBitOp(node);
-    }
-
-    Node *Check(BitOr &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckBitOp(node);
-    }
-
-    Node *Check(Xor &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckBitOp(node);
-    }
-
-    Node *Check(ShiftLeft &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckBitOp(node);
-    }
-
-    Node *Check(ShiftRight &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckBitOp(node);
-    }
-
-    Node *Check(Negate &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node)) return nn;
+    Node *Check(Negate &node, size_t reqret, TypeRef /*parent_bound*/) {
+        if (auto nn = OperatorOverload(node, reqret)) return nn;
         SubType(node.child, type_int, "negated value", node);
         DecBorrowers(node.child->lt, node);
         // Only an enum_flags value keeps its type, any other enum becomes a plain int.
@@ -339,24 +254,8 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         return &node;
     }
 
-    Node *Check(PostDecr &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckPlusPlus(node);
-    }
-
-    Node *Check(PostIncr &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckPlusPlus(node);
-    }
-
-    Node *Check(PreDecr &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckPlusPlus(node);
-    }
-
-    Node *Check(PreIncr &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        return TypeCheckPlusPlus(node);
-    }
-
-    Node *Check(UnaryMinus &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node)) return nn;
+    Node *Check(UnaryMinus &node, size_t reqret, TypeRef /*parent_bound*/) {
+        if (auto nn = OperatorOverload(node, reqret)) return nn;
         node.exptype = node.child->exptype;
         if (!node.exptype->Numeric() &&
             (node.exptype->t != V_STRUCT_S || !node.exptype->udt->sametype->Numeric()))

@@ -106,10 +106,6 @@ struct TypeCheckBase {
     // Implemented by TypeCheckFunctions.
     virtual void ReplayReturns(const SubFunction *sf, const Node &call_context) = 0;
 
-    // Implemented by TypeCheckCalls.
-    virtual TypeRef TypeCheckCall(SubFunction *&csf, List &call_args, size_t reqret, int &vtable_idx,
-                                  vector<UnTypeRef> *specializers, bool super) = 0;
-
     // Implemented by TypeCheckLocations.
     virtual string DemotionNote(const Node &n, SharedField *field = nullptr) = 0;
 
@@ -169,13 +165,6 @@ struct TypeCheckBase {
         }
         // Check if we need to do any lifetime adjustments.
         AdjustLifetime(n, recip, idents);
-        // Check for queries.
-        if (query && query_result.empty()) {
-            if ((reqret==0 && n->line == query->qloc) //reqret usually in the end of line
-             || (n->line.line > query->qloc.line && n->line.fileidx==query->qloc.fileidx)) { //If above missed
-                ProcessQuery();
-            }
-        }
     }
 
     void TypeCheckList(List *n, Lifetime lt, TypeRef parent_bound = {}) {
@@ -210,7 +199,7 @@ struct TypeCheckBase {
     string SignatureWithFreeVars(const SubFunction &sf, set<Ident *> *already_seen) {
         string s = Signature(sf) + " { ";
         size_t j = 0;
-        for (auto [i, freevar] : enumerate(sf.freevars)) {
+        for (auto &freevar : sf.freevars) {
             if (freevar.spec_type->t != V_FUNCTION &&
                 !freevar.sid->id->static_constant &&
                 (!already_seen || already_seen->find(freevar.sid->id) == already_seen->end())) {
@@ -525,11 +514,14 @@ struct TypeCheckBase {
             case V_TUPLE:
                 return type->t == V_TUPLE && ConvertsToTuple(*type->tup, *bound->tup);
             case V_TYPEID:
-                if (type->t != V_TYPEID) return false;
-                bound = bound->sub;
-                type = type->sub;
-                // This is minimalistic, but suffices for the current uses of V_TYPEID.
-                return bound->t == V_ANY;
+                // Where only the exact type will do (such as for the elements of a vector
+                // that may be added to), that is the typeid of the same type, see Equal above.
+                if (type->t != V_TYPEID || (cf & CF_EXACTTYPE)) return false;
+                // Any typeid converts to `typeid`, and that of a class to that of any of its
+                // superclasses, since what a builtin makes from it is a value of those too.
+                if (bound->sub->t == V_ANY) return true;
+                return type->sub->t == V_CLASS && bound->sub->t == V_CLASS &&
+                       SuperDistance(bound->sub->udt, type->sub->udt) >= 0;
             default:
                 return false;
         }
@@ -597,6 +589,13 @@ struct TypeCheckBase {
             at->udt->family_root == bt->udt->family_root) {
             auto sstruc = CommonSuperType(at->udt, bt->udt);
             if (sstruc) return &sstruc->thistype;
+        }
+        if (at->t == V_TYPEID && bt->t == V_TYPEID) {
+            if (at->sub->t == V_CLASS && bt->sub->t == V_CLASS) {
+                auto sstruc = CommonSuperType(at->sub->udt, bt->sub->udt);
+                if (sstruc) return st.Wrap(TypeRef(&sstruc->thistype), V_TYPEID);
+            }
+            return type_typeid;
         }
         error:
         if (err) {
@@ -788,7 +787,7 @@ struct TypeCheckBase {
 
     // Shared operator lookup and function specialization utilities.
 
-    Node *OperatorOverload(Node &n) {
+    Node *OperatorOverload(Node &n, size_t reqret) {
         TT(n.Children()[0], 1, LT_ANY);
         // If this is not an overload, we return nullptr and the first child
         // will already have been typechecked with LT_BORROW.
@@ -810,8 +809,8 @@ struct TypeCheckBase {
         // Here all we care about is to see that ctype has some kind of operator
         // overload specified for it, so that TypeCheckCall can do the actual work of finding
         // the correct overload (and we don't have to duplicate that here).
-        for (auto [i, ov] : enumerate(f->overloads)) {
-            auto atype = ov->sf->overload->givenargs[0];
+        for (auto ov : f->overloads) {
+            auto atype = ov->givenargs[0];
             if ((atype->t == V_UUDT &&
                  (DistanceToSpecializedSuper(atype->spec_udt->gudt, ctype->udt) >= 0 ||
                   (ctype->udt->g.is_abstract && DistanceFromSpecializedSub(ctype->udt, atype->spec_udt->gudt) >= 0))) ||
@@ -824,16 +823,17 @@ struct TypeCheckBase {
         have_candidates:
         if (n.SideEffect() && IsStruct(ctype->t))
             Error(n, "struct types can\'t model side effecting overloaded operators");
-        if (n.Arity() > 1) TT(n.Children()[1], 1, LT_ANY);
         auto c = new Call(n.line, f->overloads[0]->sf);
         c->children.append(n.Children(), n.Arity());
         n.ClearChildren();
-        int vtable_idx = -1;
-        vector<UnTypeRef> specializers;
-        c->exptype = TypeCheckCall(c->sf, *c, 1, vtable_idx, &specializers, false);
-        c->lt = LT_KEEP;
+        if (c->Arity() > 1) {
+            arglists.push_back(c);
+            TT(c->children[1], 1, LT_ANY);
+            arglists.pop_back();
+        }
+        auto r = c->TypeCheck(ASTChecker(), reqret, {});
         delete &n;
-        return c;
+        return r;
     }
 
     SubFunction *CloneFunction(Overload &ov) {
@@ -855,11 +855,8 @@ struct TypeCheckBase {
         sf->returntype = esf->returntype;
         sf->method_of = esf->method_of;
         sf->generics = esf->generics;
-        sf->overload->givenargs = esf->overload->givenargs;
-        sf->returned_thru_to_max = -1;
         sf->attributes = esf->attributes;
         sf->lexical_parent = esf->lexical_parent;
-        sf->overload = esf->overload;
         return sf;
     }
 
@@ -1025,7 +1022,11 @@ struct TypeCheckBase {
         // How wide the given struct is, which is the slots it takes rather than the fields it
         // declares, since the slots are what a builtin taking a numeric struct is given. Those
         // differ when a field is a struct of its own, which takes as many slots as it has.
-        auto slots = !e.Null() && e->t == V_STRUCT_S ? e->udt->numslots : -1;
+        auto slots = -1;
+        if (!e.Null() && e->t == V_STRUCT_S) {
+            EnsureUDTChecked(*e->udt, errorn);
+            slots = e->udt->numslots;
+        }
         auto flen = vt->ns->flen;
         // Check if we allow any vector length.
         if (flen == -1) flen = slots;
@@ -1064,11 +1065,13 @@ struct TypeCheckBase {
 static TypeRef SimpleResolve(UnTypeRef t, SymbolTable &st) {
     switch (t->t) {
         case V_NIL:
-        case V_VECTOR: {
-            auto e = SimpleResolve({ t->Element() }, st);
+        case V_VECTOR:
+        case V_TYPEID: {
+            if (t->sub->t == V_ANY) return TypeRef(t.get());  // `typeid`.
+            auto e = SimpleResolve({ t->sub }, st);
             if (e.Null()) return nullptr;
             if (t->t == V_NIL && !st.IsNillable(e)) return nullptr;  // TT reports this error.
-            if (&*e == t->Element()) return TypeRef(t.get());
+            if (&*e == t->sub) return TypeRef(t.get());
             return st.Wrap(e, t->t);
         }
         case V_TYPEVAR: {
