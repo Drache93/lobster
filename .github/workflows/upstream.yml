@@ -1,0 +1,144 @@
+# Keeps this fork close to aardappel/lobster: each day, if upstream's master has commits this fork's master doesn't, merge
+# them on the upstream-sync branch, build Lobster and lobsterfmt, run Lobster's tests and Creel's check against it, and
+# open (or update) a pull request with the results. A merge that conflicts opens an issue instead, naming the files.
+# (Dependabot can't do this: it follows package files, not another repository's branch.)
+#
+# A pull request opened with GITHUB_TOKEN starts no other workflow, so this one runs the checks itself and puts them in
+# the pull request's description.
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Anything new upstream?
+        id: new
+        run: |
+          git remote add upstream https://github.com/aardappel/lobster.git
+          git fetch --quiet upstream master
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Nothing new upstream."
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "count=$(git rev-list --count HEAD..upstream/master)" >> "$GITHUB_OUTPUT"
+            echo "head=$(git rev-parse --short upstream/master)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge
+        id: merge
+        if: steps.new.outputs.any == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B upstream-sync
+          if git merge --no-edit -m "Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}" upstream/master; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > conflicts.txt
+            git merge --abort
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 'Conflicts: open an issue'
+        if: steps.merge.outputs.clean == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Upstream merge conflicts (aardappel/lobster ${{ steps.new.outputs.head }})"
+          if gh issue list --state open --search "in:title Upstream merge conflicts" --json number --jq '.[0].number' | grep -q .; then
+            echo "An issue is open already."; exit 0
+          fi
+          {
+            echo "Merging ${{ steps.new.outputs.count }} new commits from aardappel/lobster master into this fork conflicts in:"
+            echo
+            sed 's/^/- `/; s/$/`/' conflicts.txt
+            echo
+            echo 'Merge it by hand: `git fetch https://github.com/aardappel/lobster.git master && git merge FETCH_HEAD`.'
+          } > body.md
+          gh issue create --title "$title" --body-file body.md
+
+      - name: Build dependencies
+        if: steps.merge.outputs.clean == 'true'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev
+
+      - name: Build Lobster and lobsterfmt
+        id: build
+        if: steps.merge.outputs.clean == 'true'
+        continue-on-error: true
+        working-directory: dev
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release > ../cmake.log 2>&1 || { tail -40 ../cmake.log; exit 1; }
+          cmake --build build --parallel 4 --target lobster lobsterfmt > ../build.log 2>&1 || { tail -60 ../build.log; exit 1; }
+
+      - name: Lobster's tests
+        id: tests
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: bin/lobster tests/unittest.lobster 2>&1 | tail -20
+
+      - uses: actions/setup-node@v4
+        if: steps.build.outcome == 'success'
+        with:
+          node-version: 20
+
+      - name: Creel's check against it
+        id: creel
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/Casaide/creel.git "$RUNNER_TEMP/creel"
+          cd "$RUNNER_TEMP/creel"
+          npm ci --no-audit --no-fund
+          LOBSTER="$GITHUB_WORKSPACE/bin/lobster" ./check.sh 2>&1 | tee "$GITHUB_WORKSPACE/creel.log"
+
+      - name: Push the branch and open or update the pull request
+        if: steps.merge.outputs.clean == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mark () { case "$1" in success) echo "passed";; skipped) echo "not run";; *) echo "**failed**";; esac; }
+          {
+            echo "Merges ${{ steps.new.outputs.count }} new commits from [aardappel/lobster](https://github.com/aardappel/lobster) master (up to ${{ steps.new.outputs.head }})."
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Lobster and lobsterfmt build | $(mark '${{ steps.build.outcome }}') |"
+            echo "| Lobster's tests (tests/unittest.lobster) | $(mark '${{ steps.tests.outcome }}') |"
+            echo "| Creel's check.sh against it | $(mark '${{ steps.creel.outcome }}') |"
+            echo
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "Once merged, Creel's LOBSTER_VERSION can move to the merge commit (creel doctor --fix then builds it for everyone)."
+            if [ -f creel.log ] && [ "${{ steps.creel.outcome }}" != success ]; then
+              echo; echo '<details><summary>Creel check output (end)</summary>'; echo; echo '```'; tail -60 creel.log; echo '```'; echo '</details>'
+            fi
+          } > body.md
+          git push --force origin upstream-sync
+          pr=$(gh pr list --head upstream-sync --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}" --body-file body.md
+          else
+            gh pr create --base master --head upstream-sync --title "Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}" --body-file body.md
+          fi
