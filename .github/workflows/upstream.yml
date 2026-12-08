@@ -21,6 +21,11 @@ concurrency:
   group: upstream-sync
   cancel-in-progress: false
 
+# (An explicit bash runs with pipefail, so a check piped into tail or tee fails its step when the check fails.)
+defaults:
+  run:
+    shell: bash
+
 jobs:
   sync:
     runs-on: ubuntu-24.04
@@ -136,9 +141,26 @@ jobs:
             fi
           } > body.md
           git push --force origin upstream-sync
+          title="Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}"
           pr=$(gh pr list --head upstream-sync --state open --json number --jq '.[0].number')
           if [ -n "$pr" ]; then
-            gh pr edit "$pr" --title "Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}" --body-file body.md
-          else
-            gh pr create --base master --head upstream-sync --title "Merge upstream aardappel/lobster ${{ steps.new.outputs.head }}" --body-file body.md
+            gh pr edit "$pr" --title "$title" --body-file body.md
+          elif ! gh pr create --base master --head upstream-sync --title "$title" --body-file body.md; then
+            # Actions may not open pull requests here (Settings > Actions > General > Workflow permissions > "Allow
+            # GitHub Actions to create and approve pull requests"). The branch is pushed: say so in an issue instead.
+            {
+              echo "The upstream-sync branch is pushed, but this workflow couldn't open its pull request: turn on"
+              echo '"Allow GitHub Actions to create and approve pull requests" in Settings > Actions > General, or open it by hand:'
+              echo "${{ github.server_url }}/${{ github.repository }}/compare/master...upstream-sync"
+              echo
+              cat body.md
+            } > issue.md
+            issue=$(gh issue list --state open --search "in:title Upstream sync needs a pull request" --json number --jq '.[0].number')
+            if [ -n "$issue" ]; then
+              gh issue edit "$issue" --body-file issue.md
+            else
+              gh issue create --title "Upstream sync needs a pull request" --body-file issue.md
+            fi
+            echo "::error::Couldn't open the pull request (Actions may not create pull requests in this repository)."
+            exit 1
           fi
