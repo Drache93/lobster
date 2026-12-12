@@ -241,11 +241,11 @@ struct CodeGenOps : virtual CodeGenBase {
         // Integer division and modulo can trap at runtime even when their result is unused.
         auto must_eval = retval || ((op == MOP_DIV || op == MOP_MOD) && !divisor_safe &&
                                     (ltype->t == V_INT ||
-                                     (!vectype.Null() && vectype->udt->sametype->t == V_INT)));
+                                     (vectype->t == V_STRUCT_S && vectype->udt->sametype->t == V_INT)));
         Gen(n->left, must_eval ? 1 : 0);
         Gen(n->right, must_eval ? 1 : 0);
         if (must_eval) {
-            auto ptype = !vectype.Null() && op < MOP_LT ? vectype : (retval ? n->exptype : ltype);
+            auto ptype = vectype->t == V_STRUCT_S && op < MOP_LT ? vectype : (retval ? n->exptype : ltype);
             GenMathOp(ltype, rtype, ptype, op, divisor_safe);
             if (!retval) TrackUseDef(ValWidth(ptype), 0);
         }
