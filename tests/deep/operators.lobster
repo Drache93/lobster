@@ -384,4 +384,11 @@ def operators_tests():
     test_true("" < "a")
     test_true("b" > "a" and "b" >= "b" and "a" <= "a")
 
+    // An unused division or modulo that is neither of ints nor of a struct, as the value of a
+    // function whose result is dropped. Only the int ones can trap, so these are not kept.
+    def unused_fdiv(a:float, b:float): return a / b
+    def unused_fmod(a:float, b:float): a % b
+    unused_fdiv(1.0, 2.0)
+    unused_fmod(1.0, 2.0)
+
 operators_tests()
