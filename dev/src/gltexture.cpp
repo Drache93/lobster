@@ -121,7 +121,7 @@ Texture CreateTexture(string_view name, const uint8_t *buf, int3 dim, int tf) {
         GL_CALL(glPixelStorei(GL_UNPACK_ALIGNMENT, 2));  // Defaults to 4.
     }
     if (tf & TF_FLOAT) {
-        #ifdef PLATFORM_WINNIX
+        #if defined(PLATFORM_WINNIX) || defined(PLATFORM_ES3)  // (Core in ES 3.0 and WebGL 2.)
             if (tf & TF_16)
                 internalformat = tf & TF_SINGLE_CHANNEL
                     ? GL_R16F
@@ -433,10 +433,7 @@ static bool hasdepthtex = false;
 static int2 framebuffersize(0);
 
 int2 GetFrameBufferSize(const int2 &screensize) {
-    #ifndef __EMSCRIPTEN__
-    if (fb) return framebuffersize;
-    #endif
-    return screensize;
+    return fb ? framebuffersize : screensize;
 }
 
 bool SwitchToFrameBuffer(const Texture &tex, int2 orig_screensize, bool depth, int tf,

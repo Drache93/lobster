@@ -87,10 +87,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact_name: Mac (Apple x64 Intel) Lobster binary
             use-x86: ON
-          - os: macos-14
+          - os: macos-15
             artifact_name: Mac (Apple ARM Silicon) Lobster binary
             use-x86: OFF
     steps:
