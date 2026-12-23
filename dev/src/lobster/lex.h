@@ -108,7 +108,7 @@ struct Lex : LoadedFile {
     set<string_view> namespaces;
 
     bool do_string_interpolation = true;
-    bool allow_shift_right = true;
+    bool single_gt = false;
     int max_errors = 0;
     int num_errors = 0;
     // The errors reported so far, see Report(), one per line (plus context lines).
@@ -190,6 +190,7 @@ struct Lex : LoadedFile {
     void PopIncludeContinue() {
         *((LoadedFile *)this) = parentfiles.back();
         parentfiles.pop_back();
+        ScanNamespaceMembers();
     }
 
     void Push(TType t, string_view a = {}) {
@@ -208,7 +209,8 @@ struct Lex : LoadedFile {
     }
 
     void Next() {
-        ReadNext();
+        NextRaw();
+        ScanNamespaceMembers();
         if (observer) observer->Read(*this);
     }
 
@@ -217,7 +219,24 @@ struct Lex : LoadedFile {
     int Here() { return observer ? observer->Here(*this) : -1; }
     void Block(int header) { if (observer) observer->Block(*this, header); }
 
-    void ReadNext() {
+    // A namespace declaration or import can introduce the prefix of the next line's
+    // first identifier, already scanned as lookahead for its indentation. Complete the
+    // name when the parser gets the token. An identifier replayed by Undo may be older
+    // than the one at the input cursor.
+    void ScanNamespaceMembers() {
+        if (token != T_IDENT || sattr.data() != tokenstart) return;
+        while (*p == '.' && namespaces.find(sattr) != namespaces.end()) {
+            p++;
+            if (!IsIdentStart(*p)) {
+                Report("missing namespace member after \".\"");
+                break;
+            }
+            while (IsIdentCont(*p)) p++;
+            sattr = string_view(tokenstart, p - tokenstart);
+        }
+    }
+
+    void NextRaw() {
         token_count++;
         if (gentokens.size()) {
             token = gentokens.back().t;
@@ -277,7 +296,7 @@ struct Lex : LoadedFile {
             } else {
                 Push(T_LINEFEED);
             }
-            ReadNext();
+            NextRaw();
         }
     }
 
@@ -413,8 +432,9 @@ struct Lex : LoadedFile {
                 return T_NOT;
             case '>':
                 cont = true;
+                if (single_gt) return T_GT;
                 second('=', T_GTEQ);
-                if (allow_shift_right) secondb('>', T_ASR, second('=', T_ASREQ));
+                secondb('>', T_ASR, second('=', T_ASREQ));
                 return T_GT;
 
             case '&':
@@ -451,9 +471,11 @@ struct Lex : LoadedFile {
                 second('=', T_DIVEQ);
                 cont = false;
                 if (*p == '/') {
+                    whitespacebefore++;
                     while (*p != '\n' && *p != '\0') p++;
                     break;
                 } else if (*p == '*') {
+                    whitespacebefore++;
                     for (;;) {
                         p++;
                         if (*p == '\0') {
@@ -575,23 +597,6 @@ struct Lex : LoadedFile {
                         case 'w':
                             if (sattr == TName(T_WHILE)) return T_WHILE;
                             break;
-                    }
-                    // Doing this in the Lex is not the cleanest, but it avoids us having to handle
-                    // namespaces everywhere the parser deals with idents.
-                    while (namespaces.find(sattr) != namespaces.end() && *p == '.') {
-                        // FIXME: we have individual uses of namespaces such as "import gl" or
-                        // simply a redeclaration of an existing namespace, etc.
-                        // However without this error if someone puts a space after "." they'll get an
-                        // unknown identifier.
-                        //if (*p != '.') Error(cat("use of namespace ", Q(sattr), " must be directly followed by \".\""));
-                        p++;
-                        if (!IsIdentStart(*p)) {
-                            Report("missing namespace member after \".\"");
-                            break;
-                        }
-                        p++;
-                        while (IsIdentCont(*p)) p++;
-                        sattr = string_view(tokenstart, p - tokenstart);
                     }
                     return T_IDENT;
                 }
@@ -774,8 +779,7 @@ struct Lex : LoadedFile {
                         i |= HexDigit(*p++) << 4;
                         i |= HexDigit(*p++);
                         char buf[7];
-                        ToUTF8(i, buf);
-                        sval += buf;
+                        sval.append(buf, ToUTF8(i, buf));
                         continue;
                     }
                     default:

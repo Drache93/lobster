@@ -74,7 +74,9 @@ struct Node {
         return false;
     }
     bool SideEffectRec() { return Any([](Node *n) { return n->SideEffect(); }); }
-    bool MayTrapRec() { return Any([](Node *n) { return n->MayTrap(); }); }
+    bool MustEvaluate() {
+        return Any([](Node *n) { return n->SideEffect() || n->MayTrap(); });
+    }
     size_t Count() {
         size_t count = 0;
         Iterate([&](Node *) { count++; });
@@ -312,18 +314,22 @@ ZERO_NODE(ErrorValue, "error", false, )
 UNARY_NODE(TypeOf, TName(T_TYPEOF), false, )
 
 BINARY_NODE(Seq, "statements", false, head, tail, )
-BINARY_NODE(Indexing, "indexing operation", false, object, index, TRAPMETHOD)
+BINARY_NODE(Indexing, "indexing operation", false, object, index, TRAPMETHOD
+    SharedField *elem = &elem_field;)
 UNARY_NODE(PostIncr, TName(T_INCR), true, )
 UNARY_NODE(PostDecr, TName(T_DECR), true, )
 UNARY_NODE(UnaryMinus, TName(T_MINUS), false, INITMETHOD SIMPLEMETHOD CONSTMETHOD)
 COER_NODE(ToFloat, "tofloat", CONSTMETHOD)
 COER_NODE(ToString, "tostring", )
 COER_NODE(ToBool, "tobool", CONSTMETHOD)
-COER_NODE(ToInt, "toint", CONSTMETHOD)
+// A typeid already occupies an integer slot. Its value is assigned during code generation.
+COER_NODE(ToInt, "toint", )
 NARY_NODE(Block, "block", false, RETURNSMETHOD CONSTMETHOD OPTMETHOD)
 BINARY_NODE_T(IfThen, "if", false, Node, condition, Block, truepart, STATEMENTMETHOD)
 TERNARY_NODE_T(IfElse, "if", false, Node, condition, Block, truepart, Block, falsepart, RETURNSMETHOD STATEMENTMETHOD)
-BINARY_NODE_T(While, "while", false, Node, condition, Block, wbody, RETURNSMETHOD STATEMENTMETHOD)
+BINARY_NODE_T(While, "while", false, Node, condition, Block, wbody, \
+    bool has_break = false; \
+    RETURNSMETHOD STATEMENTMETHOD)
 BINARY_NODE_T(For, "for", false, Node, iter, Block, fbody, STATEMENTMETHOD)
 // The borrow of the elements of the vector being iterated, when that is a variable or field
 // path and the elements are references, which the loop variable may borrow rather than own,
@@ -335,21 +341,24 @@ ZERO_NODE(ForLoopElem, "for loop element", false, \
 ZERO_NODE(ForLoopCounter, "for loop counter", false, )
 BINARY_NODE_T(Switch, "switch", false, Node, value, List, cases, \
     STATEMENTMETHOD \
-    int vtable_idx = -1; \
+    struct TypeCase { UDT *type; int index; }; \
+    vector<TypeCase> type_cases; \
     RETURNSMETHOD)
 // An `out_of_range` case has an empty pattern like `default` does (so it lands in the same
 // jump table slot), but unlike `default` it doesn't switch off enum exhaustiveness checking.
 // A `case T::` (withtype) brings the fields and methods of the switch value into scope in
 // its body unqualified, see Parser::ParseCaseBlock.
 BINARY_NODE_T(Case, "case", false, List, pattern, Node, cbody, \
+    // An empty default block reports an out-of-range enum value, see Case::Generate.
+    bool MayTrap() const { return !cbody->Arity(); } \
     bool out_of_range = false; \
     bool withtype = false; \
     bool EqAttr(const Node *o) const { \
         return out_of_range == ((Case *)o)->out_of_range && withtype == ((Case *)o)->withtype; \
     })
 BINARY_NODE(Range, "range", false, start, end, )
-ZERO_NODE(Break, "break", false, RETURNSMETHOD STATEMENTMETHOD)
-ZERO_NODE(Continue, "continue", false, RETURNSMETHOD STATEMENTMETHOD)
+ZERO_NODE(Break, "break", true, RETURNSMETHOD STATEMENTMETHOD)
+ZERO_NODE(Continue, "continue", true, RETURNSMETHOD STATEMENTMETHOD)
 // A failed assertion terminates execution, even when its value is unused.
 struct Assert : Unary {
     // The condition as written, which is what a failed assert reports (see Assert::Generate):
@@ -402,7 +411,8 @@ struct IntConstant : Node {
     EnumVal *from;
     IntConstant(const Line &ln, int64_t i) : Node(ln), integer(i), from(nullptr) {}
     bool IsConstInit() const { return true; }
-    bool IsConstProp(TypeRef) const { return true; }
+    // An enum stored as a plain int loses its name when printed.
+    bool IsConstProp(TypeRef resolved) const { return resolved->Equal(*exptype); }
     TypeRef CFType() { return from ? &from->e->thistype : type_int; }
     void Dump(string &sd) const { if (from) sd += from->name; else append(sd, integer); }
     bool EqAttr(const Node *o) const {
@@ -432,7 +442,7 @@ struct FloatConstant : Node {
 
 struct StringConstant : Node {
     string str;
-    StringConstant(const Line &ln, string &&s) : Node(ln), str(s) {}
+    StringConstant(const Line &ln, string &&s) : Node(ln), str(std::move(s)) {}
     bool IsConstInit() const { return true; }
     TypeRef CFType() { return type_string; }
     void Dump(string &sd) const { EscapeAndQuote(str, sd); }
@@ -518,6 +528,12 @@ struct GenericCall : List {
     // has the variable scopes: what is called when no function or builtin
     // takes precedence over it, see TypeCheck.
     SpecIdent *cand_var = nullptr;
+    // A function opens a scope of its own, so one declared in the same block as the
+    // variable counts as deeper and wins. A builtin wins over both.
+    bool CallsVariable() const {
+        return cand_var && !cand_native &&
+               (!cand_function || cand_var->id->scopelevel >= cand_function->scopelevel);
+    }
     GenericCall(const Line &ln, string_view name, string_view ns, bool fromdot, bool noparens,
                 bool super, vector<UnTypeRef> *spec)
         : List(ln), name(name), ns(ns), fromdot(fromdot), noparens(noparens), super(super) {
@@ -525,7 +541,9 @@ struct GenericCall : List {
     };
     bool EqAttr(const Node *o) const {
         auto gc = (GenericCall *)o;
-        if (name != gc->name || ns != gc->ns || specializers.size() != gc->specializers.size())
+        if (name != gc->name || ns != gc->ns || fromdot != gc->fromdot ||
+            (fromdot && noparens != gc->noparens) || super != gc->super ||
+            cand_var != gc->cand_var || specializers.size() != gc->specializers.size())
             return false;
         for (auto [i, s] : enumerate(specializers)) {
             if (!EqualGiven(s, gc->specializers[i])) return false;
@@ -597,6 +615,7 @@ struct AutoConstructor : List {
 struct Call : List {
     int vtable_idx = -1;
     SubFunction *sf;
+    Ident *called_var = nullptr;  // The name used to call a statically resolved function value.
     vector<UnTypeRef> specializers;
     bool super = false;
     // Typechecking gave up on this call (see TypeChecker::GiveUpCall), so `sf` says nothing
@@ -714,10 +733,11 @@ struct Define : Unary {
 struct Member : Unary {
     SpecIdent *this_sid = nullptr;
     GUDT *gudt = nullptr;
-    size_t field_idx = 0;
+    size_t own_field_idx = 0;
     bool frame = false;
     Member(const Line &ln, Node *init) : Unary(ln, init) {}
-    Field *field() const { return &gudt->fields[field_idx]; }
+    size_t FieldIndex() const { return gudt->inherited_fields + own_field_idx; }
+    Field *field() const { return &gudt->fields[FieldIndex()]; }
     void Dump(string &sd) const {
         append(sd, field()->id->name, " ");
         sd += Name();
@@ -792,6 +812,9 @@ struct EnumCoercion : Unary {
 
 struct ToLifetime : Coercion {
     uint64_t incref, decref;
+    // A tuple may have more values than the masks have bits, provided those values
+    // need no lifetime adjustment.
+    static uint64_t MaskBit(size_t i) { return i < 64 ? uint64_t(1) << i : 0; }
     ToLifetime(const Line &ln, Node *_a, uint64_t incref, uint64_t decref)
         : Coercion(ln, _a), incref(incref), decref(decref) {}
     void Dump(string &sd) const { append(sd, Name(), "<", incref, "|", decref, ">"); }
@@ -1122,8 +1145,7 @@ LValContext::LValContext(const Node &n) {
             derefs.insert(0, dot->fld);
             t = dot->child;
         } else if (auto idx = Is<Indexing>(t)) {
-            auto ic = Is<IntConstant>(idx->index);
-            derefs.insert(0, ic ? ElemField(ic->integer) : &elem_field);
+            derefs.insert(0, idx->elem);
             t = idx->object;
         } else {
             break;

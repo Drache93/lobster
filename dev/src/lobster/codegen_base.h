@@ -872,7 +872,7 @@ struct CodeGenBase {
             "wchar_t", "xor", "xor_eq", "override", "final", "NULL",
             "vm", "lv", "lo", "lvec", "lidx", "locals", "ctx", "tsld", "top", "rs", "ret",
             "epilogue", "main", "argc", "argv", "vmmeta", "Value", "VMRef", "StackPtr",
-            "RefObj", "LVector", "LString", "LObject", "VMBase", "fun_base_t", "type_elem_t",
+            "RefObj", "LVector", "LString", "LObject", "LResource", "VMBase", "fun_base_t", "type_elem_t",
             "object_dec_t", "vec", "VMSpan", "VMString", "VMField", "VMUDT", "VMSpecIdent",
             "VMEnumVal", "VMEnum", "VMMetaData",
             "vtables", "object_decs", "const_strings", "funinfo_table", "compiled_entry_point",
@@ -882,7 +882,7 @@ struct CodeGenBase {
             "span", "uint64_t", "int64_t", "memcpy", "memmove", "GLFrame", "Entry", "IDXErr",
             "IDXErrS", "BackupVar", "DecOwned", "RcStat", "DecDelete", "DecDeleteVec", "DecDeleteObj",
             "DecDeleteStr", "AssertFailed",
-            "RestoreBackup", "GetTypeSwitchID", "PushFunId", "PopFunId", "StartProfile",
+            "RestoreBackup", "PushFunId", "PopFunId", "StartProfile",
             "EndProfile", "STRING_DATA", "pctx",
         };
         if (reserved.count(name)) return true;
@@ -991,7 +991,7 @@ struct CodeGenBase {
     // the elements of a vector are, see Elem.
     string UDTName(const UDT &udt) {
         MembersOf(udt);
-        auto name = cat(udt.g.is_struct ? "elem_" : "udt_", udt.name, udt.idx);
+        auto name = cat(udt.g.is_struct ? "elem_" : "udt_", udt.name, "_", udt.idx);
         for (auto &c : name) if (!isalnum((uint8_t)c) && c != '_') c = '_';
         return name;
     }
@@ -1180,24 +1180,13 @@ struct CodeGenBase {
         return cat("(", w.text, " & ", MaskLiteral((1 << FAMILY_INDEX_BITS) - 1), ")");
     }
 
-    int ComputeBitMask(const UDT &udt) {
-        int bits = 0;
-        for (int j = 0; j < udt.numslots; j++) {
-            if (IsRefNil(SlotTypeOf(udt, j)->t)) {
-                if (j > 31) {
-                    Error("internal error: struct with too many reference fields",
-                          node_context.back()->line);
-                    break;
-                }
-                bits |= 1 << j;
-            }
-        }
-        return bits;
-    }
-
     int BitMaskForRefStruct(TypeRef type) {
         assert(type->t == V_STRUCT_R);
-        return ComputeBitMask(*type->udt);
+        uint32_t bits = 0;
+        for (int j = 0; j < std::min(ValWidth(type), TypeInfo::ref_mask_bits); j++) {
+            if (IsRefNil(SlotType(type, j)->t)) bits |= 1U << j;
+        }
+        return (int)bits;
     }
 
     bool ShouldDec(TypeLT typelt) {
@@ -1213,19 +1202,18 @@ struct CodeGenBase {
 
     // The operands of a chain of string concatenations, in order: what GenConcatOp allocates
     // one string for, and GenStringAppendOps appends one by one.
-    static void FlattenConcat(const Node *n, node_small_vector &strs) {
-        strs.push_back((Node *)n);
-        for (;;) {
-            auto c = SkipDecrefWrapper(strs[0]);
-            auto p = Is<Plus>(c);
-            if (p && p->left->exptype->t == V_STRING && p->right->exptype->t == V_STRING) {
-                strs.erase(0);
-                strs.insert(0, p->right);
-                strs.insert(0, p->left);
-            } else {
-                break;
-            }
+    using ConcatOperands = small_vector<const Node *, 4>;
+    static ConcatOperands FlattenConcat(const Node *n) {
+        ConcatOperands strs;
+        // Walking the left spine encounters right operands in reverse evaluation order.
+        while (auto p = Is<Plus>(SkipDecrefWrapper(n))) {
+            if (p->left->exptype->t != V_STRING || p->right->exptype->t != V_STRING) break;
+            strs.push_back(p->right);
+            n = p->left;
         }
+        strs.push_back(n);
+        std::reverse(strs.begin(), strs.end());
+        return strs;
     }
 
     int TempStackSize() {

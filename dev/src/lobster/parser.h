@@ -219,6 +219,11 @@ struct Parser {
               ", not where the declaration is written");
     }
 
+    IdentRef *VariableRef(Ident *id) {
+        if (OutsideRelocatedInit(id->cursid->sf_def)) RelocatedInitLocalError(id->name);
+        return new IdentRef(lex, id->cursid);
+    }
+
     void Parse() {
         auto sf = st.FunctionScopeStart();
         st.toplevel = sf;
@@ -240,11 +245,11 @@ struct Parser {
             auto errors_before = lex.num_errors;
             ParseTopExp(block);
             EndOfLine(errors_before);
-            if (lex.token == T_ENDOFINCLUDE) {
+            // An import can be its file's last statement, all the way up the include stack.
+            if (lex.token != T_ENDOFINCLUDE && !IsNext(T_LINEFEED)) break;
+            while (lex.token == T_ENDOFINCLUDE) {
                 st.EndOfInclude();
                 lex.PopIncludeContinue();
-            } else if (!IsNext(T_LINEFEED)) {
-                break;
             }
             if (Either(T_ENDOFFILE, T_DEDENT)) break;
         }
@@ -302,6 +307,16 @@ struct Parser {
         };
     }
 
+    // A prefix already known as a namespace makes the lexer group several components
+    // into one identifier. Imports and namespace declarations need the whole path.
+    string_view ParseDottedName() {
+        auto first = ExpectId();
+        if (lex.token != T_DOT) return first;
+        string path(first);
+        while (IsNext(T_DOT)) append(path, ".", ExpectId());
+        return st.StoreName(path);
+    }
+
     void ParseTopExp(Block *list, bool isprivate = false) {
         DS<int> header(block_header, lex.Here());
         switch(lex.token) {
@@ -309,18 +324,15 @@ struct Parser {
                 if (st.scopelevels.size() != 1 || isprivate)
                     Error("namespace must be used at file scope");
                 lex.Next();
-                if (lex.token == T_LINEFEED) {
+                if (lex.token == T_LINEFEED || AtEndOfFile()) {
                     // Allow empty namespace decl to reset namespace to nothing.
                     st.current_namespace = {};
                 } else {
-                    st.current_namespace = lex.sattr;
-                    Expect(T_IDENT);
-                    while (IsNext(T_DOT)) {
-                        lex.namespaces.insert(st.current_namespace);
-                        st.current_namespace = st.StoreName(st.NameSpaced(lex.sattr));
-                        Expect(T_IDENT);
-                    }
-                    lex.namespaces.insert(st.current_namespace);
+                    auto ns = ParseDottedName();
+                    st.current_namespace = ns;
+                    for (size_t dot = ns.find('.'); dot != ns.npos; dot = ns.find('.', dot + 1))
+                        lex.namespaces.insert(ns.substr(0, dot));
+                    lex.namespaces.insert(ns);
                 }
                 break;
             case T_PRIVATE:
@@ -347,13 +359,8 @@ struct Parser {
                     // A leading dot makes the import relative to the directory of
                     // the importing file, e.g. "import .foo" or "import .sub.foo".
                     relative = IsNext(T_DOT);
-                    fn = lex.sattr;
-                    Expect(T_IDENT);
-                    while (IsNext(T_DOT)) {
-                        fn += "/";
-                        fn += lex.sattr;
-                        Expect(T_IDENT);
-                    }
+                    fn = ParseDottedName();
+                    std::replace(fn.begin(), fn.end(), '.', '/');
                     fn += ".lobster";
                     if (relative) {
                         // Prefix the directory of the current file. Normalize any \ to /
@@ -465,7 +472,7 @@ struct Parser {
                         }
                         def->vals.emplace_back(ev);
                         if (incremental) {
-                            cur++;
+                            cur = (int64_t)((uint64_t)cur + 1);
                         } else {
                             // The smallest power of two above the previous value, or 1 after
                             // one that is not positive.
@@ -580,7 +587,7 @@ struct Parser {
                 // in a free-standing method we can't allow new fields to be added when a subclass
                 // has already copied them. We can maybe lift this restriction.
                 if (gudt->has_subclasses) Error("member cannot be added in freestanding method to class that has been subclassed");
-                auto field_idx = gudt->fields.size();
+                auto own_field_idx = gudt->fields.size() - gudt->inherited_fields;
                 {
                     SymbolTable::BoundTypeVars btv(st, gudt->generics);
                     // FIXME: this will lookup idents in this exp in the current context, and it should do so
@@ -604,7 +611,7 @@ struct Parser {
                 }
                 auto member = new Member(lex, initc);
                 member->gudt = gudt;
-                member->field_idx = field_idx;
+                member->own_field_idx = own_field_idx;
                 member->frame = frame;
                 member->this_sid = this_sid;
                 for (UDT *udt = gudt->first; udt; udt = udt->next) {
@@ -666,7 +673,7 @@ struct Parser {
             if (id->predeclaration) {
                 if (iscond)
                     Error("can\'t define pre-declaration in condition");
-                if (type.Null() || !type->Equal(*id->giventype))
+                if (!id->giventype.Null() && (type.Null() || !type->Equal(*id->giventype)))
                     Error("must specify same type as pre-declaration");
                 if (isconst != id->constant)
                     Error("let/var doesn\'t match pre-declaration");
@@ -734,16 +741,14 @@ struct Parser {
         lex.Mark(TR_GENERIC);
         Expect(T_LT);
         int64_t bits = 0;
-        if (lex.token == T_INT) {
-            bits = lex.ival;
-            lex.Next();
-        } else {
-            Error("bit width expected, found ", Q(lex.TokStr()));
-        }
-        // This may be the end of the line, so make sure Lex doesn't see it as a GT op.
-        lex.OverrideCont(false);
-        lex.Mark(TR_GENERIC);
-        Expect(T_GT);
+        ParseAngleContents([&]() {
+            if (lex.token == T_INT) {
+                bits = lex.ival;
+                lex.Next();
+            } else {
+                Error("bit width expected, found ", Q(lex.TokStr()));
+            }
+        });
         if (type->t == V_INT) {
             if (bits <= 0 || bits > 64 || bits % 8) {
                 Error("bit width of an int field must be a multiple of 8 up to 64, not ", bits);
@@ -817,10 +822,15 @@ struct Parser {
         auto sname = st.MaybeMakeNameSpace(ExpectId(), true);
         if (IsNext(T_ASSIGN)) {
             // A specialization of an existing struct
-            // ParseSup's result is unpacked by hand rather than with a structured binding,
-            // since capturing one in a lambda (below) is not allowed before C++20, and the NDK's
-            // clang enforces that.
             auto gsup = ParseSup(is_struct).first;
+            // A non-generic declaration, including a pre-declaration awaiting its fields,
+            // has exactly one specialization shared by all its uses.
+            if (!gsup->IsGeneric()) {
+                if (gsup->predeclaration) Error("must specialize fully defined type");
+                else Error("concrete type ", Q(gsup->name), " does not take generic parameters");
+                if (IsNext(T_LT)) ParseSpecializerList([&]() { ParseType(false); });
+                return;
+            }
             auto udt = st.MakeSpecialization(*gsup, sname, true, true);
             Expect(T_LT);
             SpecUDT specializers(gsup);
@@ -828,7 +838,6 @@ struct Parser {
             udt->bound_generics.assign(specializers.specializers.begin(),
                                        specializers.specializers.end());
             if (isprivate != gsup->isprivate) Error("specialization must have same privacy level");
-            if (gsup->predeclaration) Error("must specialize fully defined type");
             if (is_abstract) Error("specialization cannot be abstract");
             st.ResolveFields(*udt, lex);
             parent_list->Add(new UDTRef(line, udt));
@@ -868,14 +877,19 @@ struct Parser {
             }
             if (lex.token == T_IDENT) {
                 lex.MarkPrevious(TR_INHERIT);
-                // Unpacked by hand, see the lambda capture comment above.
+                // Capturing a structured binding in a lambda requires C++20.
                 auto sup = ParseSup(is_struct);
                 auto gsup = sup.first;
                 auto ssup = sup.second;
-                if (gsup == gudt) {
-                    Error("can\'t inherit from ", Q(lastid));
+                // The declaration chain is walked while parsing the fields, before
+                // ResolveFields can check the corresponding specializations.
+                for (auto g = gsup; g; g = GetGUDTAny(g->gsuperclass)) {
+                    if (g != gudt) continue;
+                    if (gsup == gudt) Error("can\'t inherit from ", Q(lastid));
+                    else Error("inheritance cycle in type ", Q(gudt->name));
                     gsup = &st.ErrorStruct();
                     ssup = nullptr;
+                    break;
                 }
                 InheritFrom(gudt, gsup);
                 if (ssup) {
@@ -900,32 +914,27 @@ struct Parser {
                     if (IsNext(T_ATTRIBUTE)) {
                         auto [key, value] = ParseAttribute(gudt->attributes);
                         if (key == "serializable") {
-                            // A struct in an abstract struct family carries its type, so it
-                            // can be serialized by id like a class.
-                            if (!udt || gudt->IsGeneric() || is_abstract ||
-                                (is_struct && !FamilyRootOf(gudt))) {
+                            if (!udt || gudt->IsGeneric() || is_abstract) {
                                 Error("serializable attribute only for non-generic non-abstract"
                                       " classes and structs with an abstract struct superclass");
                             } else {
-                                if (value.empty()) {
-                                    ++serializable_id_last;
-                                } else {
+                                auto id = serializable_id_last + 1;
+                                std::errc ec{};
+                                if (!value.empty()) {
                                     // An attribute value is kept as written, and may be any
                                     // kind of constant, or a name.
                                     auto hex = value.size() > 2 && value[0] == '0' &&
                                                (value[1] == 'x' || value[1] == 'X');
-                                    std::errc ec;
-                                    auto id = parse_int<int>(hex ? value.substr(2) : value,
-                                                             hex ? 16 : 10, &ec);
-                                    if (ec != std::errc())
-                                        Error("serializable attribute value must be an integer,"
-                                              " found ", Q(value));
-                                    else if (id < 0 || id > 0x10000)
-                                        Error("serializable attribute value out of range");
-                                    else
-                                        serializable_id_last = id;
+                                    id = parse_int<int>(hex ? value.substr(2) : value,
+                                                        hex ? 16 : 10, &ec);
                                 }
-                                udt->serializable_id = serializable_id_last;
+                                if (ec != std::errc())
+                                    Error("serializable attribute value must be an integer,"
+                                          " found ", Q(value));
+                                else if (id < 0 || id > 0x10000)
+                                    Error("serializable attribute value out of range");
+                                else
+                                    udt->serializable_id = serializable_id_last = id;
                             }
                         }
                     } else {
@@ -943,10 +952,10 @@ struct Parser {
                     }
                 });
             }
-            // A struct with an abstract struct superclass has the type field, so it may be
-            // without fields of its own, like a value of an enum.
+            // A superclass supplies at least one field (the type field for an abstract
+            // struct), even if it is only pre-declared here.
             if (gudt->fields.empty() && gudt->is_struct && !gudt->is_abstract &&
-                !FamilyRootOf(gudt))
+                !GetGUDTAny(gudt->gsuperclass))
                 Error("structs cannot be empty");
         } else {
             // Abstract or pre-declaration.
@@ -985,9 +994,8 @@ struct Parser {
     // Makes `gudt` a subclass of `gsup`: it starts out with the fields of `gsup`.
     void InheritFrom(GUDT *gudt, GUDT *gsup) {
         gsup->has_subclasses = true;
-        for (auto &fld : gsup->fields) {
-            gudt->fields.push_back(fld);
-        }
+        gudt->fields.insert(gudt->fields.begin(), gsup->fields.begin(), gsup->fields.end());
+        gudt->inherited_fields = gsup->fields.size();
     }
 
     // The end of any type declaration, once its generics and fields are known: gives the
@@ -1187,7 +1195,9 @@ struct Parser {
                     if (nargs == 1 && (atype->t == V_UUDT || IsUDT(atype->t))) {
                         self = GetGUDTAny(atype);
                         self_withtype = withtype;
-                        btv.Push(self->generics);
+                        // As in an inline method, the method's own type variables take
+                        // precedence over same-named ones from the receiver.
+                        btv.PushOuter(self->generics);
                     }
                     ov->givenargs.push_back({ atype });
                 } else {
@@ -1202,7 +1212,8 @@ struct Parser {
                     default_args.push_back(ErrorExp());
                 }
                 if (!IsNext(T_COMMA)) break;
-                if (sf->args.size() == maxargs) Error("too many arguments for ", Q(*name));
+                if (nargs == maxargs)
+                    Error("too many arguments for ", name ? Q(*name) : "anonymous function");
             }
         }
         if (parens) ExpectClosing(T_RIGHTPAREN);
@@ -1279,7 +1290,10 @@ struct Parser {
             Expected(T_COLON);
             has_body = true;
         }
-        if (!has_body) {
+        if (has_body) {
+            if (f.istype)
+                Error("function ", Q(f.name), " is declared both as function type and regular function");
+        } else {
             // This must be a function type.
             if (f.istype || f.overloads.size() > 1)
                 Error("redefinition of function type ", Q(*name));
@@ -1329,7 +1343,7 @@ struct Parser {
         if (self_withtype) gudtstack.push_back(self);
         // Parse the body.
         Line line = lex;
-        if (!f.istype) {
+        if (has_body) {
             auto block = new Block(lex);
             ov->gbody = block;
             ParseBody(block, -1, false);
@@ -1341,23 +1355,25 @@ struct Parser {
         return new FunRef(line, sf);
     }
 
-    // The type specializers (or generic type names) between < and >, `f` parsing each. The >
-    // is an operator to the lexer, which would take a line break after it as continuing the
-    // line, and two of them as a shift. The Expect below is what lexes the token after the >,
-    // which for a list nested in another (`A<B<C<int>>>`) is still inside that one, so the
-    // lexer goes back to how the list around this one had it.
-    template<typename F> void ParseSpecializerList(F f) {
-        lex.MarkPrevious(TR_GENERIC);
-        auto outer = lex.allow_shift_right;
-        lex.allow_shift_right = false;
-        for (;;) {
+    // After a type's '<', a '>' closes the current list even in '>>' or '>='.
+    // Restore the enclosing mode before lexing the next token, which may start a new line.
+    template<typename F> void ParseAngleContents(F f) {
+        {
+            DS<bool> ds(lex.single_gt, true);
             f();
-            if (lex.token == T_GT || !ListSep(T_COMMA, T_GT)) break;
         }
-        lex.allow_shift_right = outer;
         lex.OverrideCont(false);
         lex.Mark(TR_GENERIC);
         Expect(T_GT);
+    }
+
+    template<typename F> void ParseSpecializerList(F f) {
+        lex.MarkPrevious(TR_GENERIC);
+        ParseAngleContents([&]() {
+            do {
+                f();
+            } while (lex.token != T_GT && ListSep(T_COMMA, T_GT));
+        });
     }
 
     // The return types of a function, which are a tuple when there is more than one.
@@ -1370,8 +1386,10 @@ struct Parser {
             types.push_back(ParseType(false, sfreturntype));
         } while (IsNext(T_COMMA));
         dest = st.NewTuple(types.size());
-        for (auto [i, type] : enumerate(types))
+        for (auto [i, type] : enumerate(types)) {
+            if (type->t == V_VOID) Error(Q("void"), " must be the only return type");
             dest->Set(i, &*type, IsRefNil(type->t) ? LT_KEEP : LT_ANY);
+        }
         return dest;
     }
 
@@ -1428,19 +1446,16 @@ struct Parser {
                 lex.Next();
                 lex.Mark(TR_GENERIC);
                 Expect(T_LT);
-                auto id = ExpectId();
-                auto rt = LookupResourceType(id);
-                if (rt) {
-                    dest = &rt->thistype;
-                } else {
-                    Error("unknown resource type ", Q(id));
-                    dest = ErrorType<T>();
-                }
-                // This may be the end of the line, so make sure Lex doesn't see it
-                // as a GT op.
-                lex.OverrideCont(false);
-                lex.Mark(TR_GENERIC);
-                Expect(T_GT);
+                ParseAngleContents([&]() {
+                    auto id = ExpectId();
+                    auto rt = LookupResourceType(id);
+                    if (rt) {
+                        dest = &rt->thistype;
+                    } else {
+                        Error("unknown resource type ", Q(id));
+                        dest = ErrorType<T>();
+                    }
+                });
                 break;
             }
             case T_IDENT: {
@@ -1571,7 +1586,7 @@ struct Parser {
             case T_RETURN: {
                 lex.Next();
                 Node *rv = nullptr;
-                if (!Either(T_LINEFEED, T_DEDENT, T_FROM)) {
+                if (!Either(T_LINEFEED, T_DEDENT, T_FROM) && !AtEndOfFile()) {
                     rv = ParseMultiRet(ParseOpExp());
                 } else {
                     rv = new DefaultVal(lex);
@@ -2043,7 +2058,7 @@ struct Parser {
                     auto id = st.Lookup(lex.sattr);
                     if (id) {
                         lex.Next();
-                        return new TypeOf(lex, new IdentRef(lex, id->cursid));
+                        return new TypeOf(lex, VariableRef(id));
                     }
                 }
                 auto tn = new TypeAnnotation(lex, ParseType(false));
@@ -2397,25 +2412,17 @@ struct Parser {
             gudt = nullptr;
             udt = nullptr;
         }
-        if (gudt) {
-            Expect(T_LEFTCURLY);
-            if (gudt->is_abstract)
-                Error("cannot instantiate abstract class/struct ", Q(gudt->name));
-            // Field/tag resolution and default values are filled in by
-            // AutoConstructor::TypeCheck, since the fields of this type may
-            // not be complete yet (a pre-declared type, or a superclass that
-            // is), and defaults cloned here would not track that.
-            auto constructor = AssertIs<AutoConstructor>(ParseAutoConstructor());
-            constructor->giventype = type;
-            return constructor;
-        }
         if (!type.Null()) {
-            Expect(T_LEFTCURLY);
-            if (type->t != V_TYPEVAR)
+            if (!IsNext(T_LEFTCURLY)) {
+                Expected(T_LEFTCURLY);
+                return ErrorExp();
+            }
+            if (gudt && gudt->is_abstract)
+                Error("cannot instantiate abstract class/struct ", Q(gudt->name));
+            if (!gudt && type->t != V_TYPEVAR)
                 Error("type ", Q(TypeName(type)), " does not have a {} constructor");
-            // Which fields this has is only known once the type variable is
-            // bound, so tags, defaults and the arg count are all resolved
-            // by AutoConstructor::TypeCheck, same as for a named type.
+            // AutoConstructor::TypeCheck resolves tags, defaults and the argument count
+            // once pre-declarations are complete and type variables are bound.
             auto constructor = AssertIs<AutoConstructor>(ParseAutoConstructor());
             constructor->giventype = type;
             return constructor;
@@ -2476,7 +2483,7 @@ struct Parser {
                 }
                 id->Read();
             }
-            return new IdentRef(lex, id->cursid);
+            return VariableRef(id);
         }
         auto id = st.Lookup(idname);
         SymbolTable::WithStackElem *wse = nullptr;
@@ -2518,8 +2525,7 @@ struct Parser {
             if (f || nf) return ErrorExp("can\'t use named function ", Q(idname), " as value");
             else return ErrorExp("unknown identifier ", Q(idname));
         }
-        if (OutsideRelocatedInit(id->cursid->sf_def)) RelocatedInitLocalError(idname);
-        return new IdentRef(lex, id->cursid);
+        return VariableRef(id);
     }
 
     bool IsNext(TType t) {

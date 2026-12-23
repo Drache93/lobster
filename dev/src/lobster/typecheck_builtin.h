@@ -34,6 +34,10 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
         return err;
     }
 
+    static bool BuiltinRefFits(const Narg &arg, TypeRef type) {
+        return IsRefNilNoStruct(type->t) && !(arg.non_nil && type->t == V_NIL);
+    }
+
     // Whether argument `i` of the call is acceptable to argument `arg` of overload `cnf`.
     bool BuiltinArgFits(const NativeCall &node, const NativeFun *cnf, const Narg &arg, size_t i) {
         if (i >= node.children.size()) {
@@ -56,7 +60,7 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
         // argument loop does. Anything else has to find its overload elsewhere, and is told
         // what there is when it fits none of them, rather than being reported against this
         // one.
-        if (arg.vttype->t == V_ANY && !arg.flags && !IsRefNilNoStruct(etype->t)) return false;
+        if (arg.vttype->t == V_ANY && !arg.flags && !BuiltinRefFits(arg, etype)) return false;
         return true;
     }
 
@@ -220,13 +224,17 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
                 argtype = type_string;
                 typed = true;
             }
-            auto cf_const = arg.flags & NF_CONST ? CF_COVARIANT : CF_NONE;
+            auto variance = [](const Narg &a) { return a.flags & NF_CONST ? CF_COVARIANT : CF_NONE; };
             int flag = NF_SUBARG1;
             for (int sa = 0; sa < 3; sa++) {
                 if (arg.flags & flag) {
                     if (arg.flags & NF_UNION) {
                         argtypes[sa] = Union(argtypes[sa], c->exptype, "left", "right",
                                                 CF_NONE, &node);
+                        // append copies the outer vector but shares its elements. The
+                        // widened type must also accept the first argument's elements.
+                        SubType(node.children[sa], argtypes[sa], ArgName(sa), node.nf->name,
+                                variance(node.nf->args[sa]));
                     }
                     SubType(c,
                                node.nf->args[sa].vttype->t == V_VECTOR && argtypes[sa]->t == V_VECTOR && argtype->t != V_VECTOR
@@ -234,7 +242,7 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
                                 : argtypes[sa],
                             ArgName(i),
                             node.nf->name,
-                            cf_const);
+                            variance(arg));
                     // Stop these generic params being turned into any by SubType below.
                     typed = true;
                 }
@@ -252,8 +260,9 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
                     // Special purpose type checking to allow any reference type for functions like
                     // copy/equal/hash etc. Note that this is the only place in the language where
                     // we allow this!
-                    if (!IsRefNilNoStruct(c->exptype->t))
-                        RequiresError("reference type", c->exptype, *c, node.nf->args[i].name, node.nf->name);
+                    if (!BuiltinRefFits(arg, c->exptype))
+                        RequiresError(arg.non_nil ? "non-nil reference type" : "reference type",
+                                      c->exptype, *c, arg.name, node.nf->name);
                     typed = true;
                 } else if (IsStruct(c->exptype->t) &&
                            !(arg.flags & NF_ANYWIDTH) &&
@@ -266,7 +275,7 @@ struct TypeCheckBuiltin : virtual TypeCheckLocations {
             if (arg.vttype->t != V_STRUCT_NUM && !(arg.flags & NF_ANYWIDTH))
                 NoStruct(*c, node.nf->name);
             if (!typed) {
-                SubType(c, argtype, ArgName(i), node.nf->name, cf_const);
+                SubType(c, argtype, ArgName(i), node.nf->name, variance(arg));
             }
             argtypes[i] = c->exptype;
             StorageType(c->exptype, node);

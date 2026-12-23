@@ -34,7 +34,7 @@
 
 namespace lobster {
 
-SlabAlloc *g_current_slaballoc = nullptr;
+thread_local SlabAlloc *g_current_slaballoc = nullptr;
 
 const Type g_type_int(V_INT);
 const Type g_type_float(V_FLOAT);
@@ -124,7 +124,7 @@ TypeRef WrapKnown(UnTypeRef elem, ValueType with) {
             case V_INT:      return elem->e ? nullptr : type_vector_int;
             case V_FLOAT:    return type_vector_float;
             case V_STRING:   return &g_type_vector_string;
-            case V_RESOURCE: return &elem->rt->thistypevec;
+            case V_RESOURCE: return elem->rt ? &elem->rt->thistypevec : nullptr;
             case V_VECTOR:   switch (elem->sub->t) {
                 case V_INT:    return elem->sub->e ? nullptr : &g_type_vector_vector_int;
                 case V_FLOAT:  return &g_type_vector_vector_float;
@@ -156,7 +156,7 @@ TypeRef WrapKnown(UnTypeRef elem, ValueType with) {
             case V_INT:       { static const Type t(V_NIL, &g_type_int); return elem->e ? nullptr : &t; }
             case V_FLOAT:     { static const Type t(V_NIL, &g_type_float); return &t; }
             case V_STRING:    { static const Type t(V_NIL, &g_type_string); return &t; }
-            case V_RESOURCE:  { return &elem->rt->thistypenil; }
+            case V_RESOURCE:  return elem->rt ? &elem->rt->thistypenil : nullptr;
             case V_VECTOR: switch (elem->sub->t) {
                 case V_INT:    { static const Type t(V_NIL, &g_type_vector_int); return elem->sub->e ? nullptr : &t; }
                 case V_FLOAT:  { static const Type t(V_NIL, &g_type_vector_float); return &t; }
@@ -189,19 +189,14 @@ void RegisterBuiltin(NativeRegistry &nfr, const char *ns, const char *name,
 }
 
 // Returns an error, or empty when the query is ready to be answered by the typechecker.
-string PrepQuery(Query &query, vector<pair<string, string>> &filenames) {
+string PrepQuery(Query &query, const vector<pair<string, string>> &filenames) {
     for (auto [i, fn] : enumerate(filenames)) {
         if (fn.first == query.file) {
-            query.qloc.fileidx = (int)i;
-            break;
+            query.qloc = Line(parse_int<int>(query.line), (int)i);
+            return {};
         }
     }
-    if (query.qloc.fileidx < 0) {
-        return "query file not part of compilation: " + query.file;
-    }
-    query.qloc.line = parse_int<int>(query.line);
-    query.filenames = &filenames;
-    return {};
+    return "query file not part of compilation: " + query.file;
 }
 
 // Logs how many functions and nodes specialization cloned, and the most cloned functions.
@@ -403,7 +398,7 @@ pair<string, iint> RunJIT(NativeRegistry &nfr, string_view fn,
                          " (seconds): ", SecondsSinceStart() - start_time);
                 if (ropts.compile_only) return true;
                 auto vmmeta = (const VMMetaData *)exports[4];
-                if (!vmmeta || vmmeta->code_version != LOBSTER_CODE_FORMAT_VERSION)
+                if (vmmeta->code_version != LOBSTER_CODE_FORMAT_VERSION)
                     THROW_OR_ABORT("code is from a different version of Lobster");
                 auto vmargs = VMArgs {
                     nfr, string(fn), vmmeta,
@@ -532,6 +527,8 @@ LString *CompileRunCCode(VM &vm, LString **result, Value code, Value input) {
             "unsigned long long strlen(const char *s);\n"
             "#line 1 \"c_code\"\n";
         auto source = prelude + string(code.sval()->strv());
+        // MIR diagnoses a missing final newline even for a one-line snippet.
+        if (source.back() != '\n') source += '\n';
         // memmove is already added by RunC() itself.
         static const void *imports[] = {
             "input_buf", (const void *)CCodeInputBuf,
@@ -552,10 +549,6 @@ LString *CompileRunCCode(VM &vm, LString **result, Value code, Value input) {
         auto ok = RunC(source.c_str(), nullptr, error, imports, export_names, vm.vma.jit_options,
             [&](void **exports) -> bool {
                 auto cmain = (int (*)())exports[0];
-                if (!cmain) {
-                    error = "C code must contain a main() function";
-                    return false;
-                }
                 cmain();
                 return true;
             });

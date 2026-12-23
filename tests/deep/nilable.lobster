@@ -69,6 +69,12 @@ def nil_tests():
         test_true(true)
     else:
         test_true(false, "m0 == nil was false")
+    if nil != m1:
+        test_eq(slen(m1), 1)
+    if nil == m1:
+        test_true(false)
+    else:
+        test_eq(slen(m1), 1)
 
     // or with nil as default, and chains of nilables.
     test_eq(maybe(0) or "dflt", "dflt")
@@ -86,6 +92,15 @@ def nil_tests():
     test_true(progressive == nil)
     progressive = "now set"
     test_eq(progressive.length, 7)  // No check needed anymore.
+
+    // Multiple assignment stores from right to left.
+    var first:DNBox? = nil
+    var second:DNBox? = nil
+    def pair(): return DNBox {}, DNBox {}
+    first, second = pair()
+    test_eq(first.val + second.val, 14)
+    first.val, first = 2, DNBox {}
+    test_eq(first.val, 2)
 
     // assert promotes to non-nil.
     let asrt = assert maybe(1)

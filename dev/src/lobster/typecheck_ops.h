@@ -115,10 +115,7 @@ struct TypeCheckOps : virtual TypeCheckLocations {
     }
 
     Node *TypeCheckMathOpEqBit(BinOp &n, size_t reqret) {
-        if (auto nn = OperatorOverload(n, reqret)) return nn;
-        if (auto idr = Is<IdentRef>(n.left)) FlipSpeculative(idr->sid);
-        DecBorrowers(n.left->lt, n);
-        TT(n.right, 1, LT_BORROW);
+        if (auto nn = CheckAssignmentOperands(n, reqret)) return nn;
         CheckLval(n.left);
         auto ltype = n.left->exptype;
         auto is_shift = Is<ShiftLeftEq>(&n) || Is<ShiftRightEq>(&n);
@@ -136,10 +133,7 @@ struct TypeCheckOps : virtual TypeCheckLocations {
     }
 
     Node *TypeCheckMathOpEq(BinOp &n, size_t reqret) {
-        if (auto nn = OperatorOverload(n, reqret)) return nn;
-        if (auto idr = Is<IdentRef>(n.left)) FlipSpeculative(idr->sid);
-        DecBorrowers(n.left->lt, n);
-        TT(n.right, 1, LT_BORROW);
+        if (auto nn = CheckAssignmentOperands(n, reqret)) return nn;
         CheckLval(n.left);
         n.exptype = n.left->exptype;
         if (n.exptype->IsEnum()) {
@@ -164,10 +158,8 @@ struct TypeCheckOps : virtual TypeCheckLocations {
         EnsureUDTChecked(*u->udt, n);
         auto nslots = u->udt->numslots;
         n.exptype = st.GetVectorType(V_INT, 0, nslots);
-        if (n.exptype.Null()) {
-            n.exptype = type_error;
-            Error(n, "no suitable struct of int type of size ", nslots, " known");
-        }
+        if (n.exptype.Null())
+            ErrorNode(n, "no suitable struct of int type of size ", nslots, " known");
     }
 
     Node *TypeCheckComp(BinOp &n, size_t reqret) {
@@ -270,14 +262,16 @@ struct TypeCheckOps : virtual TypeCheckLocations {
 
 TypeRef UnaryMinus::SimpleType(SymbolTable &st) {
     auto type = child->SimpleType(st);
+    // A user-defined operator can return a different type.
+    if (type.Null() || IsUDT(type->t)) return nullptr;
     // An enum negates as a plain int, see UnaryMinus::TypeCheck.
-    if (!type.Null() && type->t == V_INT && type->e) return type_int;
+    if (type->IsEnum()) return type_int;
     return type;
 }
 
 TypeRef BinOp::SimpleType(SymbolTable &st) {
     auto ltype = left->SimpleType(st);
-    if (ltype.Null()) return nullptr;
+    if (ltype.Null() || IsUDT(ltype->t)) return nullptr;
     // A string on the left of + makes the right side get converted to
     // string whatever it is, so the type doesn't depend on it.
     if (Is<Plus>(this) && ltype->t == V_STRING) return type_string;

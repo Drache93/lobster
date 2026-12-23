@@ -60,9 +60,10 @@ struct Narg {
     TypeRef vttype = type_undefined;
     NArgFlags flags = NF_NONE;
     string_view name;
-    char default_val = 0;
+    int default_val = 0;
     Lifetime lt = LT_UNDEF;
     bool optional = false;
+    bool non_nil = false;  // A! requires a reference with a runtime type to inspect.
 
     void Set(const char *&tid, Lifetime def, Named *nf) {
         char t = *tid++;
@@ -92,6 +93,7 @@ struct Narg {
                 case 'k': lt = LT_KEEP; break;
                 case 'b': lt = LT_BORROW; break;
                 case 'm': flags = flags | NF_MUTATES; break;
+                case '!': non_nil = true; break;
                 case ']': {
                     auto wrapped = WrapKnown(vttype, V_VECTOR);
                     if (wrapped.Null()) nf->Error("unknown vector type");
@@ -120,12 +122,14 @@ struct Narg {
                         vttype = &rt->thistype;
                     } else {
                         if (*tid < '/' || *tid > '9') nf->Error("int out of range");
-                        char val = *tid++ - '0';
+                        // '/' encodes -1, including on targets with unsigned char.
+                        auto val = *tid++ - '0';
                         if (vttype->ElementIfNil()->Numeric())
                             default_val = val;
-                        else if (vttype->t == V_STRUCT_NUM)
+                        else if (vttype->t == V_STRUCT_NUM) {
+                            if (val < 1 || val > 4) nf->Error("numeric struct width must be 1..4");
                             vttype = FixedNumStruct(vttype->ns->t, val);
-                        else
+                        } else
                             nf->Error(cat("illegal type: ", vttype->t));
                     }
                     break;

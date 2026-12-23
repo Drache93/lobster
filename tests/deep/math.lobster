@@ -81,6 +81,10 @@ def math_tests():
     test_eq(round(2.5), 3)
     test_eq(round(0.5), 1)
     test_eq(round(-0.5), -1)
+    test_eq(round(0.49999999999999994), 0)
+    test_eq(round(-0.49999999999999994), 0)
+    test_eq(round(float2 { 4503599627370497.0, -4503599627370497.0 }),
+            int2 { 4503599627370497, -4503599627370497 })
     test_eq(fraction(1.25), 0.25)
     test_eq(fraction(-1.25), 0.75)  // f - floor(f), so always >= 0.
     test_eq(fraction(2.0), 0.0)
@@ -114,6 +118,9 @@ def math_tests():
 
     // div forces float division on ints.
     test_eq(div(7, 2), 3.5)
+    test_true(div(1, 0) > 1.0e300)
+    let undefined_division = div(0, 0)
+    test_true(undefined_division != undefined_division)
     test_true(div(4, 2) is float)
 
     // clamp / in_range.
@@ -126,6 +133,7 @@ def math_tests():
     test_true(not in_range(10, 10))   // Range is exclusive.
     test_true(in_range(5, 10, 5))     // Bias is inclusive.
     test_true(not in_range(4, 10, 5))
+    test_true(not in_range(0x7fffffffffffffff, 2, 0x7fffffffffffffff))
     test_true(in_range(5.0, 10.0, 1.0))
     test_true(not in_range(11.0, 10.0, 1.0))
 

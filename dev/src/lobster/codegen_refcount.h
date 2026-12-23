@@ -146,21 +146,15 @@ struct CodeGenRefCount : virtual CodeGenBase {
     }
 
     void GenPop(TypeLT typelt) override {
-        if (IsStruct(typelt.type->t)) {
-            if (typelt.type->t == V_STRUCT_R) {
-                // TODO: alternatively call a single helper with a list or bitmask?
-                // See BitMaskForRefStruct.
-                for (int j = typelt.type->udt->numslots - 1; j >= 0; j--) {
-                    auto stype = SlotTypeOf(*typelt.type->udt, j);
-                    if (IsRefNil(stype->t)) EmitPopRef(RtTypeOf(stype));
-                    else GenPopSlot();
-                }
-            } else {
-                // A struct of scalars is just slots to give up.
-                TrackUseDef(typelt.type->udt->numslots, 0);
-            }
-        } else {
-            if (ShouldDec(typelt)) EmitPopRef(RtTypeOf(typelt.type)); else GenPopSlot();
+        auto width = ValWidth(typelt.type);
+        if (!ShouldDec(typelt)) {
+            TrackUseDef(width, 0);
+            return;
+        }
+        for (int j = width - 1; j >= 0; j--) {
+            auto stype = SlotType(typelt.type, j);
+            if (IsRefNil(stype->t)) EmitPopRef(RtTypeOf(stype));
+            else GenPopSlot();
         }
     }
 
@@ -192,12 +186,13 @@ struct CodeGenRefCount : virtual CodeGenBase {
             assert(i < ssize(temptypestack));
             auto type = temptypestack[temptypestack.size() - 1 - fi].type;
             if (IsRefNil(node.child->exptype->Get(i)->t)) {
-                if (node.incref & (1LL << i)) {
+                auto bit = ToLifetime::MaskBit(i);
+                if (node.incref & bit) {
                     assert(IsRefNil(type->t));
                     ForEachRefSlot(type, stack_offset,
                                    [&](int off, RTType rtt) { EmitIncRef(off, rtt); });
                 }
-                if (node.decref & (1LL << i)) {
+                if (node.decref & bit) {
                     assert(IsRefNil(type->t));
                     ForEachRefSlot(type, stack_offset,
                                    [&](int off, RTType rtt) { EmitKeep(off, rtt); });

@@ -22,6 +22,15 @@ namespace lobster {
 
 struct TypeCheckLocations : virtual TypeCheckBase {
     vector<FlowItem> flowstack;
+    // Promotions used in each assignment target being checked, see CheckAssignmentOperands.
+    struct TargetFlow {
+        size_t depth;
+        struct Read { size_t index; TypeRef type; };
+        small_vector<Read, 2> reads;
+    };
+    vector<TargetFlow> targets;
+    // Left operand promotions that changed while checking the right operand.
+    unordered_map<const BinOp *, vector<FlowItem>> changed_left_flow;
     // What FlowItem::demoted_by points to.
     vector<unique_ptr<Demotion>> demotions;
     // The function whose writes ReplayAssigns is checking at the current call site.
@@ -134,7 +143,15 @@ struct TypeCheckLocations : virtual TypeCheckBase {
         if (left.now->Numeric() && !left.now->IsEnum()) return left.now;
         for (size_t i = max_flowstack_size; i > 0; i--) {
             auto &flow = flowstack[i - 1];
-            if (flow.SamePath(left)) return flow.now;
+            if (!flow.SamePath(left)) continue;
+            if (!targets.empty() && !flow.now->Equal(*flow.old)) {
+                for (auto &target : reverse(targets)) {
+                    // A promotion local to the target will be established there at runtime.
+                    if (i > target.depth) break;
+                    target.reads.push_back({ i - 1, flow.now });
+                }
+            }
+            return flow.now;
         }
         return left.old;
     }
@@ -200,49 +217,43 @@ struct TypeCheckLocations : virtual TypeCheckBase {
         while (flowstack.size() > start) flowstack.pop_back();
     }
 
-    void CheckFlowTypeChangesSub(bool iftrue, const Node *condition) {
+    size_t CheckFlowTypeChanges(bool iftrue, const Node *condition) {
+        auto start = flowstack.size();
         condition = SkipCoercions(condition);
         auto type = condition->exptype;
-        if (auto c = Is<IsType>(condition)) {
+        if (auto c = Is<Or>(condition)) {
+            CheckFlowTypeChangesAndOr(iftrue, c);
+        } else if (auto c = Is<And>(condition)) {
+            CheckFlowTypeChangesAndOr(iftrue, c);
+        } else if (auto c = Is<IsType>(condition)) {
             // A `?` on a type that cannot be nilable makes the test a nil check (see
             // IsType::ConstVal), which promotes nothing.
             if (iftrue && !c->accepts_nil) CheckFlowTypeIdOrDot(*c->child, c->resolvedtype);
         } else if (auto c = Is<Not>(condition)) {
-            CheckFlowTypeChangesSub(!iftrue, c->child);
+            CheckFlowTypeChanges(!iftrue, c->child);
         } else if (auto eq = Is<Equal>(condition)) {
-            if (Is<Nil>(eq->right)) CheckFlowTypeChangesSub(!iftrue, eq->left);
+            if (Is<Nil>(eq->right)) CheckFlowTypeChanges(!iftrue, eq->left);
+            else if (Is<Nil>(eq->left)) CheckFlowTypeChanges(!iftrue, eq->right);
         } else if (auto neq = Is<NotEqual>(condition)) {
-            if (Is<Nil>(neq->right)) CheckFlowTypeChangesSub(iftrue, neq->left);
+            if (Is<Nil>(neq->right)) CheckFlowTypeChanges(iftrue, neq->left);
+            else if (Is<Nil>(neq->left)) CheckFlowTypeChanges(iftrue, neq->right);
         } else {
             if (iftrue && type->t == V_NIL) CheckFlowTypeIdOrDot(*condition, type->Element());
         }
+        return start;
     }
 
     void CheckFlowTypeChangesAndOr(bool iftrue, const BinOp *condition) {
         // AND only works for then, and OR only for else.
         if (iftrue == (Is<And>(condition) != nullptr)) {
-            // This allows for a chain of and's without allowing mixed operators.
-            auto cleft = SkipCoercions(condition->left);
-            if (typeid(*cleft) == typeid(*condition)) {
-                CheckFlowTypeChanges(iftrue, condition->left);
+            auto it = changed_left_flow.find(condition);
+            if (it != changed_left_flow.end()) {
+                flowstack.insert(flowstack.end(), it->second.begin(), it->second.end());
             } else {
-                CheckFlowTypeChangesSub(iftrue, condition->left);
+                CheckFlowTypeChanges(iftrue, condition->left);
             }
-            CheckFlowTypeChangesSub(iftrue, condition->right);
+            CheckFlowTypeChanges(iftrue, condition->right);
         }
-    }
-
-    size_t CheckFlowTypeChanges(bool iftrue, const Node *condition) {
-        auto start = flowstack.size();
-        condition = SkipCoercions(condition);
-        if (auto c = Is<Or>(condition)) {
-            CheckFlowTypeChangesAndOr(iftrue, c);
-        } else if (auto c = Is<And>(condition)) {
-            CheckFlowTypeChangesAndOr(iftrue, c);
-        } else {
-            CheckFlowTypeChangesSub(iftrue, condition);
-        }
-        return start;
     }
 
     void BackupFlow(size_t upto, vector<TypeRef> &dest) {
@@ -319,8 +330,9 @@ struct TypeCheckLocations : virtual TypeCheckBase {
     // writes still reach the loop exit (directly or over a later iteration).
     // Save those demotions at the actual jump, before a branch restores the
     // incoming types for its siblings. Only the innermost loop is its target.
-    void RecordLoopFlowExit() {
+    void RecordLoopFlowExit(bool is_break) {
         auto &loop = scopes.back().loop_flow.back();
+        if (is_break) loop.has_break = true;
         for (auto [i, was] : enumerate(loop.entry)) {
             auto &fi = flowstack[i];
             if (!fi.now->Equal(*was)) loop.demoted.push_back({ i, fi.demoted_by });
@@ -337,6 +349,39 @@ struct TypeCheckLocations : virtual TypeCheckBase {
     }
 
     // Writes, and every path that may name what they write.
+
+    // Overload resolution needs the left side first. A built-in assignment evaluates
+    // it last, so the promotions used by receivers, index expressions and compound
+    // assignments must still hold after evaluating the right side.
+    Node *CheckAssignmentOperands(BinOp &n, size_t reqret) {
+        targets.push_back({ flowstack.size(), {} });
+        auto nn = OperatorOverload(n, reqret);
+        auto reads = std::move(targets.back().reads);
+        targets.pop_back();
+        if (nn) return nn;
+        auto assign = Is<Assign>(n);
+        if (assign && LvalueLifetime(*n.left, false) == LT_UNDEF) {
+            // The left side already reported the uninitialized variable.
+            TT(n.right, 1, LT_ANY);
+            return GiveUp(n);
+        }
+        if (auto idr = Is<IdentRef>(n.left)) FlipSpeculative(idr->sid);
+        DecBorrowers(n.left->lt, n);
+        TT(n.right, 1, assign ? LvalueLifetime(*n.left, false) : LT_BORROW);
+        for (auto [index, type] : reads) {
+            auto &flow = flowstack[index];
+            // A plain store doesn't read the previous value at the destination.
+            if (assign && flow.SamePath(LValContext(*n.left))) continue;
+            auto current = UseFlow(flow);
+            if (!ConvertsTo(current, type, CF_NONE)) {
+                Error(*n.left, "assignment target requires ", Q(flow.Name()), " to be ",
+                      Q(TypeName(type)), ", got ", Q(TypeName(current)),
+                      " after evaluating the right hand side");
+                break;
+            }
+        }
+        return nullptr;
+    }
 
     // `overwritetype` is what an assignment stores, see AssignEvent.
     void CheckLval(Node *n, TypeRef overwritetype = {}) {

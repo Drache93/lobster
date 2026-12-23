@@ -133,6 +133,17 @@ def structs_tests():
     vsv[0][0] = 9
     test_eq(vsv[0], int2 { 9, 3 })
 
+    // The index can assign to a different local, field or element.
+    var si = 0
+    var target = int2_0
+    target[si++] = 11
+    test_eq(si, 1)
+    test_eq(target, int2 { 11, 0 })
+    let counters = [ 1 ]
+    vsv[0][counters[0]++] += 5
+    test_eq(counters[0], 2)
+    test_eq(vsv[0], int2 { 9, 8 })
+
     // Comparison operators on structs return int structs; any/all reduce them.
     test_eq(int2 { 2, 5 } < 5, int2 { 1, 0 })
     test_eq(int2 { 2, 5 } <= 5, int2 { 1, 1 })
@@ -222,6 +233,10 @@ def structs_tests():
     test_eq(sh.f.y, 4)
     test_eq(sh.f.y--, 4)
     test_eq(++sh.f.x, 3)
+    let other = SHolder {}
+    sh.f[other.f.x++] = 13
+    test_eq(other.f.x, 1)
+    test_eq(sh.f, int2 { 13, 3 })
     var dsbm = DSB { DSA { 1, 2 }, 3 }
     dsbm.a.y = 9             // Struct nested in a struct var.
     test_eq(dsbm.a, DSA { 1, 9 })
@@ -302,6 +317,10 @@ def structs_tests():
     test_eq(manhattan(int3 { 1, -2, 3 }), 6)
     test_eq(cross(float3 { 1.0, 0.0, 0.0 }, float3 { 0.0, 1.0, 0.0 }), float3 { 0.0, 0.0, 1.0 })
     test_eq(volume(int3 { 2, 3, 4 }), 24)
+    test_eq(volume(int2 { 65536, 65536 }), 4294967296)
+    test_eq(volume(int3 { -50000, 50000, 2 }), -5000000000)
+    test_eq(volume(int2 { 0x4000000000000000, 2 }), 0x8000000000000000)
+    test_eq(manhattan(int2 { 0x7fffffffffffffff, -1 }), 0x8000000000000000)
     test_eq(volume(float2 { 2.5, 4.0 }), 10.0)
     test_approx(normalize(float2 { 3.0, 4.0 }), float2 { 0.6, 0.8 })
     test_eq(normalize(float2_0), float2_0)  // Zero vector passes through.
@@ -362,6 +381,29 @@ def structs_tests():
         test_eq(st.x + st.y, 3)
 
     // Structs with reference-counted members.
+    // The reference mask covers 32 slots. A scalar and a reference lie beyond it.
+    struct Wide:
+        head = "head"
+        a = int4_1
+        b = int4_1
+        c = int4_1
+        d = int4_1
+        e = int4_1
+        f = int4_1
+        g = int4_1
+        h = int4_1
+        tail = [ 1 ]
+    let wide = [ Wide {} ]
+    for(wide) item:
+        test_eq(item.h.w, 1)
+        test_eq(item.tail[0], 1)
+    let copied = deepcopy(wide, 2)
+    copied[0].tail[0] = 2
+    test_eq(wide[0].tail[0], 1)
+    wide[0] = copied[0]
+    copied.truncate(0)
+    test_eq(wide[0].tail[0], 2)
+
     let rs = vec2<string> { "a", "b" }
     let rsv = [ rs, vec2<string> { "c", "d" } ]
     test_eq(rsv[1].y, "d")
@@ -374,6 +416,9 @@ def structs_tests():
     test_eq(dsrd.s, "hellohello")
     test_seq(dsrd.v, [ 123, 123 ])
     let dsrs = [ DSR { "one", [ 1 ] }, DSR { "two", [ 2 ] } ]
+    dsrs.top()  // Discard a borrowed struct. Its fields still belong to the vector.
+    test_eq(dsrs[1].s, "two")
+    test_seq(dsrs[1].v, [ 2 ])
     dsrd = dsr_double(dsrs[1])
     test_eq(dsrd.s, "twotwo")
     let dsrn = DSRN { "A", DSR { "B", [ 64 ] } }

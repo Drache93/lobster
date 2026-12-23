@@ -22,6 +22,10 @@ class DReflTypeIds:
 def reflection_tests():
     suite("reflection")
 
+    def int_type(): return typeof int
+    int_type()
+    test_eq(int_type(), typeof int)
+
     // is on scalars and references.
     test_true(1 is int)
     test_true(1.5 is float)
@@ -113,6 +117,13 @@ def reflection_tests():
     test_true(typeof DReflSub != typeof DRefl)
     let tbany:typeid = tb
     test_eq(tbany, typeof DReflSub)
+    // A typeid is a scalar. Its static type determines which typeid types it satisfies.
+    test_true((typeof int) is typeid)
+    test_true((typeof int) is typeid<int>)
+    test_true(not ((typeof int) is int))
+    test_true((typeof DReflSub) is typeid<DRefl>)
+    test_true(not (tb is typeid<DReflSub>))
+    test_true(not (tbany is typeid<DRefl>))
     // Which binds a type variable of a function to T.
     def typeid_of<T>(t:typeid<T>) -> [T]: return []
     test_true(typeid_of(tb) is [DRefl])
@@ -126,6 +137,13 @@ def reflection_tests():
     test_eq(type_element_string(r.v), "int")
     test_eq(type_element_string([ 1.5 ]), "float")
     test_eq(type_id(r), type_id(DRefl {}))
+    var calls = 0
+    def next_string():
+        calls++
+        return string(calls)
+    def dynamic_id(x): return type_id(x)
+    test_eq(dynamic_id("1"), type_id(next_string()))
+    test_eq(calls, 1)
     test_true(type_id([ 1 ]) != type_id([ 1.5 ]))
     // Dynamic type of a subclass value, seen through a superclass type.
     test_true(type_id(dref_as_base(DReflSub {})) == type_id(DReflSub {}))

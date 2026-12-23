@@ -8,6 +8,18 @@ import std
 def inlining_tests():
     suite("inlining")
 
+    // A write to a field needs the argument's local copy, even for a constant constructor.
+    def move_x(p:int2):
+        p.x++
+        return p
+    test_eq(move_x(int2 { 1, 2 }), int2 { 2, 2 })
+    test_eq(move_x(int2 { 3, 4 }), int2 { 4, 4 })
+
+    def set_component(p:int2, i:int):
+        p[i] = 9
+        return p.x + p.y
+    test_eq(set_component(int2 { 1, 2 }, 1), 10)
+
     def clamp_step(v:int, lo:int, hi:int) -> int:
         if v < lo: return lo
         if v > hi: return hi
@@ -193,5 +205,22 @@ def inlining_tests():
     test_true(make_is_base() is InlIsA)
     test_true(not (make_is_base() is InlIsB))
     test_eq(is_effects, 2)
+
+    // Discarding an argument must still leave control with the enclosing loop.
+    def ignore_arg(x:int): return 7
+    var visits = 0
+    for(5) i:
+        ignore_arg(if i == 1: continue else: 3)
+        ignore_arg(if i == 3: break else: 4)
+        visits++
+    test_eq(visits, 2)
+
+    // Converting an enum to int drops its name at each of these boundaries.
+    let typed:int = true
+    def show_int(x:int): return string(x)
+    def int_result() -> int: return true
+    test_eq(string(typed), "1")
+    test_eq(show_int(false), "0")
+    test_eq(string(int_result()), "1")
 
 inlining_tests()

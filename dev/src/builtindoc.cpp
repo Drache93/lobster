@@ -26,7 +26,8 @@ void DumpBuiltinNames(NativeRegistry &nfr) {
         s += nf->name;
         s += "|";
     }
-    WriteFile("builtin_functions_names.txt", false, s, false);
+    if (!WriteFile("builtin_functions_names.txt", false, s, false))
+        THROW_OR_ABORT("cannot write: builtin_functions_names.txt");
 }
 
 void DumpBuiltinTable(NativeRegistry &nfr) {
@@ -123,13 +124,7 @@ string GetBuiltinDoc(NativeRegistry &nfr, bool group_subsystem, string (&doc_tag
             s += cat(doc_tags[Tags::ParamName][0], argname, doc_tags[Tags::ParamName][1]);
             s += doc_tags[Tags::Font][0];
             s += doc_tags[Tags::ParamType][0];
-            if (a.vttype->t != V_ANY) {
-                s += a.flags & NF_BOOL
-                    ? "bool"
-                    : escape(TypeName(a.vttype->ElementIfNil()));
-            } else {
-                s += "any";
-            }
+            s += escape(BuiltinTypeName(a, true));
             s += doc_tags[Tags::ParamType][1];
             s += doc_tags[Tags::Font][1];
             if (a.optional && (int)i > last_not_optional) {
@@ -157,7 +152,7 @@ string GetBuiltinDoc(NativeRegistry &nfr, bool group_subsystem, string (&doc_tag
             for (auto [i, a] : enumerate(nf->retvals)) {
                 s += doc_tags[Tags::RetTypeWrap][0];
                 s += doc_tags[Tags::Font][0];
-                s += escape(TypeName(a.vttype));
+                s += escape(BuiltinTypeName(a));
                 s += doc_tags[Tags::Font][1];
                 s += doc_tags[Tags::RetTypeWrap][1];
                 if (i < nf->retvals.size() - 1) s += ", ";
@@ -199,7 +194,8 @@ void DumpBuiltinDoc(NativeRegistry &nfr, bool group_subsystem) {
     /* Param        */  {"", ""},
     /* RetTypeWrap  */  {"", ""}};
     string s = GetBuiltinDoc(nfr, group_subsystem, html_tags, HTMLEscape);
-    WriteFile("builtin_functions_reference.html", false, s, false);
+    if (!WriteFile("builtin_functions_reference.html", false, s, false))
+        THROW_OR_ABORT("cannot write: builtin_functions_reference.html");
 }
 
 void DumpBuiltinDocJson(NativeRegistry &nfr) {

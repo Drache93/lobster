@@ -44,6 +44,7 @@ void unit_test_all() {
     #endif
     unit_test_varint();
     unit_test_unicode();
+    unit_test_parse_float();
     unit_test_packed_vector();
     unit_test_small_vector();
     unit_test_stack_vector();
@@ -194,8 +195,13 @@ int main(int argc, char* argv[]) {
                     opts.jit_options.mir = true;
                     // The optimization level is optional, so only take the next argument if it
                     // could not be anything else.
-                    if (arg + 1 < argc && IsDigitsOnly(argv[arg + 1]))
-                        opts.jit_options.optimize_level = parse_int<int>(string_view(argv[++arg]));
+                    if (arg + 1 < argc && IsDigitsOnly(argv[arg + 1])) {
+                        std::errc ec;
+                        auto level = parse_int<int>(string_view(argv[++arg]), 10, &ec);
+                        if (ec != std::errc() || level > 3)
+                            THROW_OR_ABORT("MIR optimization level must be in 0..3");
+                        opts.jit_options.optimize_level = level;
+                    }
                 }
                 else if (a == "--c-out") { c_out = true; }
                 else if (a == "--rcstats") { opts.rcstats = true; g_rcstats_enabled = true; }
@@ -248,6 +254,8 @@ int main(int argc, char* argv[]) {
             }
         }
         for (; arg < argc; arg++) { program_args.push_back(argv[arg]); }
+        if (opts.code_pak && !opts.jit_mode)
+            THROW_OR_ABORT("--rpak cannot be combined with --cpp");
 
         unit_test_all();
 
@@ -259,6 +267,16 @@ int main(int argc, char* argv[]) {
         RegisterCoreLanguageBuiltins(nfr);
         auto loader = EnginePreInit(nfr);
 
+        if (!mainfile.empty() && !fn.empty()) {
+            // Both paths are relative to the command line's working directory.
+            // InitPlatform makes the main file's directory the base for later lookups.
+            for (auto path : { &fn, &mainfile }) {
+                std::error_code ec;
+                auto absolute = std::filesystem::absolute(*path, ec);
+                if (ec) THROW_OR_ABORT(cat("cannot resolve path: ", *path));
+                *path = absolute.string();
+            }
+        }
         if (!InitPlatform(GetMainDirFromExePath(argv[0]),
                           !mainfile.empty() ? mainfile
                                             : (!fn.empty() ? fn : string(default_lpak)),
@@ -276,7 +294,8 @@ int main(int argc, char* argv[]) {
         LOG_INFO("lobster version " GIT_COMMIT_INFOSTR);
 
         for (auto &import : imports) AddDataDir(import);
-        if (!fn.empty()) fn = StripDirPart(fn);
+        if (!fn.empty() && (mainfile.empty() || StripFilePart(fn) == StripFilePart(mainfile)))
+            fn = StripDirPart(fn);
 
         string c_codegen;
         if (fn.empty()) {
@@ -294,11 +313,10 @@ int main(int argc, char* argv[]) {
             string dump;
             string pakfile;
             auto start_time = SecondsSinceStart();
-            dump.clear();
-            pakfile.clear();
             opts.query = !query.kind.empty() ? &query : nullptr;
             for (;;) {
                 c_codegen.clear();
+                pakfile.clear();  // Each compilation appends its own files and directory.
                 auto err = Compile(nfr, fn, {}, opts, c_codegen,
                                    parsedump ? &dump : nullptr, lpak ? &pakfile : nullptr);
                 if (!err.empty()) return fail(err);
@@ -315,11 +333,11 @@ int main(int argc, char* argv[]) {
                 return 0;
             }
             LOG_INFO("time to compile (seconds): ", SecondsSinceStart() - start_time);
-            if (parsedump) {
-                WriteFile("parsedump.txt", false, dump, false);
-            }
+            if (parsedump && !WriteFile("parsedump.txt", false, dump, false))
+                THROW_OR_ABORT("cannot write: parsedump.txt");
             if (lpak) {
-                WriteFile(lpak, true, pakfile, false);
+                if (!WriteFile(lpak, true, pakfile, false))
+                    THROW_OR_ABORT(cat("cannot write: ", lpak));
                 return 0;
             }
         }
@@ -339,13 +357,8 @@ int main(int argc, char* argv[]) {
         } else {
             // FIXME: make less hard-coded.
             auto out = "dev/compiled_lobster/src/compiled_lobster.cpp";
-            FILE *f = fopen((MainDir() + out).c_str(), "w");
-            if (f) {
-                fputs(c_codegen.c_str(), f);
-                fclose(f);
-            } else {
+            if (!WriteFile(MainDir() + out, false, c_codegen, true))
                 THROW_OR_ABORT(cat("cannot write: ", out));
-            }
         }
     }
     #ifdef USE_EXCEPTION_HANDLING

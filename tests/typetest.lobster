@@ -113,6 +113,14 @@ run_test("types"):
         // Multiple return:
         let mr1, mr2 = x.mr()
         assert mr1 == 2 and mr2 == "b"
+
+    do():
+        // Each declared variable is promoted from its own initializer.
+        def pair(): return 123, "abc"
+        let n, s:string? = pair()
+        assert n == 123 and s.length == 3
+
+    do():
         // Static dispatch on generic types!
         class D<T>:
             x:T
@@ -135,6 +143,15 @@ run_test("types"):
             assert b == ""
         def f(x): assert x == ""
         f(a)  // Promoted type should be passed.
+
+    do():
+        class Box:
+            v = 1
+        let b = Box {}
+        def box(): return b
+        var s:string? = "hello"
+        box().v, s = 2, nil
+        assert b.v == 2 and s == nil
 
     do():
         // Use of type variables:
@@ -213,6 +230,9 @@ run_test("types"):
         assert n<string>() == nil::string
         def o<T>(): return []::T        // As vector type.
         assert equal(o<string>(), []::string)
+        def first<T>(xs:[T]?) -> T: return (assert xs)[0]
+        assert first([5]) == 5
+        assert first(["abc"]) == "abc"
         def p<T>(): return typeof T     // Use with typeof.
         assert p<string>() == 5
 
@@ -225,6 +245,14 @@ run_test("types"):
         assert t2(a).ts[0] == 1
 
     do():
+        def pair(): return 1, []
+        let n, a:[int] = pair()
+        let m, b:[string] = pair()
+        a.push(n)
+        b.push("s")
+        assert a[0] == m and b[0] == "s"
+
+    do():
         // Test generics passed on to default values.
         class set1<T>:
             dict:dictionary<T, int> = dictionary<T, int>(5)
@@ -235,6 +263,19 @@ run_test("types"):
         a1.dict.set("a", 13)
         a2.dict.set("a", 13)
         assert a1.dict.get("a", 0) == a2.dict.get("a", 0)
+
+    do():
+        // A later, closer overload takes precedence over all earlier ties.
+        class Root:
+            a = 1
+        class Mid : Root
+            b = 2
+        class Leaf : Mid
+            c = 3
+        def pick(a:int, b:Root, c:int): return 1
+        def pick(a:int, b:Root, c:string): return 2
+        def pick(a:int, b:Mid, c:int): return 3
+        assert pick(0, Leaf {}, 4) == 3
 
     do():
         // Instantiate generics while choosing an overload.
@@ -256,11 +297,23 @@ run_test("types"):
         append(bs, as)
         // RHS is constructor so can't alias:
         let xs:[A] = [ B {} ]
+        // An optional parameter can also receive a fresh vector.
+        def objects(v:[A]?): return (assert v)[0].a
+        def strings(v:[string?]?): return (assert v)[0]
+        def numbers(v:[int]?): return (assert v)[0]
+        assert objects([ B {} ]) == 1
+        assert strings([ "hi" ]) == "hi"
+        assert numbers([ true ]) == 1
         // Same in function call context
         def f(ys:[A]): ys
         f([ B {} ])
         // Or from a union:
         f(if as[0].a == 1: [ A {} ] else: [ B {} ])
+        def choose(c:int):
+            if c: return [ B {} ]
+            return [ A {} ]
+        let cs:[A] = choose(1)
+        assert cs.length == 1
 
     do():
         // Classes may have attributes.
@@ -288,3 +341,9 @@ run_test("types"):
         foo({ nil })
         foo({ { nil } })
         foo({ { nil, b: 2 } })
+
+    do():
+        class Box<V>:
+            value:V
+        def unbox<T>(b:Box<Box<T>>) -> T: return b.value.value
+        assert unbox(Box<Box<int>> { Box<int> { 7 } }) == 7

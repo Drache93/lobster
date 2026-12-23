@@ -89,7 +89,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
     // context of functions.
     bool CompatibleReturns(const SubFunction &ssf) {
         for (auto &re : ssf.reuse_return_events) {
-            auto sf = re.first;
+            auto sf = re.target;
             if (auto isc = ActiveScopeOf(sf->parent)) {
                 if (isc->sf->reqret != sf->reqret) return false;
             } else if (!checking_dead_code) {
@@ -207,24 +207,18 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             CompatibleReturns(sf);
     }
 
-    void UnWrapBoth(UnTypeRef &otype, TypeRef &atype) {
-        while (otype->Wrapped() && otype->t == atype->t) {
-            otype = otype->Element();
-            atype = atype->Element();
-        }
-    }
-
-    void BindTypeVar(UnTypeRef giventype, TypeRef atype,
-                     vector<GenericTypeVariable> &generics, GUDT *parent = nullptr) {
-        auto otype = giventype;
-        UnWrapBoth(otype, atype);
-        if (otype->t == V_NIL) {
+    void BindTypeVar(UnTypeRef otype, TypeRef atype,
+                     vector<GenericTypeVariable> &generics) {
+        // A non-nil argument may omit a nil wrapper, e.g. [int] passed to [T]?.
+        while (otype->Wrapped()) {
+            if (otype->t == atype->t) atype = atype->Element();
+            else if (otype->t != V_NIL) break;
             otype = otype->Element();
         }
         if (otype->t == V_TYPEID) {
             // A `typeid` says nothing about the type its variable would be.
             if (atype->t == V_TYPEID && atype->sub->t != V_ANY)
-                BindTypeVar({ otype->sub }, atype->sub, generics, parent);
+                BindTypeVar({ otype->sub }, atype->sub, generics);
             return;
         }
         if (otype->t == V_TYPEVAR) {
@@ -234,9 +228,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                     break;
                 }
             }
-        } else if (otype->t == V_UUDT &&
-                   IsUDT(atype->t) &&
-                   otype->spec_udt->gudt != parent) {  // Avoid recursion!
+        } else if (otype->t == V_UUDT && IsUDT(atype->t)) {
             // The argument may be of a subtype of the given type, in which case the type
             // variables take their values from the specialization of the given type it
             // derives from.
@@ -244,7 +236,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                 if (otype->spec_udt->gudt != &udt->g) continue;
                 assert(otype->spec_udt->specializers.size() == udt->bound_generics.size());
                 for (auto [i, s] : enumerate(otype->spec_udt->specializers)) {
-                    BindTypeVar({ s }, udt->bound_generics[i], generics, otype->spec_udt->gudt);
+                    BindTypeVar({ s }, udt->bound_generics[i], generics);
                 }
                 break;
             }
@@ -757,26 +749,19 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             // Of the overloads whose argument `type` is a subtype of, the closest one in its
             // class hierarchy wins, `distance` giving how far up the argument of an overload
             // is; equally close ones all stay, for the next argument to decide between.
-            auto pick_closest = [&](Overload *ov, auto distance) {
-                if (matches.size() != 1) {
-                    matches.push_back(ov);
-                    return;
-                }
-                auto dist = distance(ov), odist = distance(matches[0]);
-                if (dist < odist) matches[0] = ov;
-                else if (dist == odist) matches.push_back(ov);
+            int best_dist = INT_MAX;
+            auto pick_closest = [&](Overload *ov, int dist) {
+                if (dist < 0 || dist > best_dist) return;
+                if (dist < best_dist) matches.clear();
+                best_dist = dist;
+                matches.push_back(ov);
             };
             // Then see if there's a match by subtyping.
             if (matches.empty()) {
                 for (auto ov : pickfrom) {
                     auto arg = ov->givenargs[argidx];
                     if (arg->t != V_UUDT || !IsDynamicType(type)) continue;
-                    if (DistanceToSpecializedSuper(arg->spec_udt->gudt, type->udt) < 0) continue;
-                    pick_closest(ov, [&](Overload *o) {
-                        // Only what this loop added is in matches, so this is a V_UUDT too.
-                        return DistanceToSpecializedSuper(o->givenargs[argidx]->spec_udt->gudt,
-                                                          type->udt);
-                    });
+                    pick_closest(ov, DistanceToSpecializedSuper(arg->spec_udt->gudt, type->udt));
                 }
             }
             if (matches.empty()) {
@@ -786,12 +771,9 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
                         matches.push_back(ov);
                         continue;
                     }
-                    pick_closest(ov, [&](Overload *o) {
-                        // A class or family struct converts only to a superclass, or to a
-                        // nilable one, which is a step further up than the class itself.
-                        auto a = o->givenargs[argidx];
-                        return SuperDistance(a->ElementIfNil()->udt, type->udt) + (a->t == V_NIL);
-                    });
+                    // A nilable superclass is a step further up than the class itself.
+                    auto a = ov->givenargs[argidx];
+                    pick_closest(ov, SuperDistance(a->ElementIfNil()->udt, type->udt) + (a->t == V_NIL));
                 }
             }
             // Then see if there's a match if we'd instantiate a fully generic arg.
@@ -906,6 +888,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
             return dc;
         } else {
             auto c = new Call(dc->line, sf);
+            c->called_var = dc->sid->id;
             c->children.append(dc->children.data(), dc->children.size());
             dc->children.clear();
             c->exptype =
@@ -925,11 +908,7 @@ struct TypeCheckCalls : virtual TypeCheckLocations {
         auto nf = node.cand_native;
         auto fld = node.cand_field;
         auto ff = node.cand_function;
-        // A variable holding a function value is what gets called when there is one in scope and
-        // no function of the name is declared in a deeper scope: a function opens a scope of its
-        // own, so one declared in the same block as the variable counts as deeper and wins. A
-        // builtin wins over both.
-        if (node.cand_var && !nf && (!ff || node.cand_var->id->scopelevel >= ff->scopelevel)) {
+        if (node.CallsVariable()) {
             if (node.super) ErrorAlways(node, "super must precede function call");
             // This node stays in the tree while the new one is typechecked, as it does in the
             // other cases below: what walks the argument lists it may be in meanwhile (see

@@ -44,6 +44,9 @@ def control_tests():
     // Any false-y value selects the else branch.
     test_eq(if nil: 1 else: 2, 2)
     test_eq(if 0.0: 1 else: 2, 2)
+    def choose_float(x:string?): return (x and 3.0) or 7.0
+    test_eq(choose_float(nil), 7.0)
+    test_eq(choose_float("x"), 3.0)
     // Branches of different numeric types unify to float.
     let rc = 1 < 2
     let iu = 1
@@ -272,6 +275,19 @@ def control_tests():
         case 4..6, 8: "maybe"
         default: "what?"
     test_seq(st, [ "what?", "no", "yes2", "yes3", "maybe", "maybe", "maybe", "what?", "maybe", "what?" ])
+    // Multiple results from both jump table and comparison cases.
+    def pair(n): return n, string(n)
+    for(4) i:
+        let n, s = switch i:
+            case 0..2: pair(i)
+            default: pair(3)
+        let m, t = switch s:
+            case "3": pair(3)
+            default: pair(i)
+        test_eq(n, i)
+        test_eq(m, i)
+        test_eq(t, string(i))
+
     // switch on floats, with exact cases and inclusive float ranges.
     def swf(f:float): return switch f:
         case 10.0..20.0: true

@@ -16,6 +16,8 @@
 // modifying operators that write to them.
 // Shared state and emission helpers come from CodeGenBase in codegen_base.h.
 
+#include <tuple>
+
 namespace lobster {
 
 struct CodeGenLval : virtual CodeGenBase {
@@ -441,6 +443,25 @@ struct CodeGenLval : virtual CodeGenBase {
         f_lval_packed = nullptr;
     }
 
+    // An index such as i++ can itself assign to an lvalue. Preserve the target of
+    // the outer assignment, including the generated locals that hold its address.
+    void GenStructIndex(const Node *index) {
+        if (Is<IntConstant>(index) || Is<IdentRef>(index)) {
+            Gen(index, 1);
+            return;
+        }
+        auto target = std::make_tuple(f_lval_kind, f_lval_idx, f_lval_udt, f_lval_elem,
+                                      f_lval_elems, f_lval_index);
+        if (f_lval_kind == LVK_FIELD) cb += "    { LObject *_lo = lo;\n";
+        if (f_lval_kind == LVK_ELEM)
+            cb += "    { void *_lvec = lvec; long long _lidx = lidx;\n";
+        Gen(index, 1);
+        std::tie(f_lval_kind, f_lval_idx, f_lval_udt, f_lval_elem,
+                 f_lval_elems, f_lval_index) = std::move(target);
+        if (f_lval_kind == LVK_FIELD) cb += "    lo = _lo; }\n";
+        if (f_lval_kind == LVK_ELEM) cb += "    lvec = _lvec; lidx = _lidx; }\n";
+    }
+
     // A struct indexed at runtime, the one case that steps into the lvalue it was handed.
     void EmitLvalStructIndex(int offset, int numslots) {
         TrackUseDef(1, 0);
@@ -575,9 +596,7 @@ struct CodeGenLval : virtual CodeGenBase {
         TrackUseDef(op == LV_SADD ? sappend_slots : LvalModifierUses(op, width), 0);
         if (f_lval_packed) {
             GenLvalModifierPacked(op, type);
-            return;
-        }
-        if (op == LV_WRITE) {
+        } else if (op == LV_WRITE) {
             CopyConsumed(cb, Lval(0, type), Slot(1, type));
         } else if (op == LV_WRITEREF) {
             // Whatever was there loses a reference to make way for what is written over it.
@@ -587,12 +606,11 @@ struct CodeGenLval : virtual CodeGenBase {
             CopyConsumed(cb, Lval(0, type), Slot(1, type));
         } else if (op == LV_WRITEV || op == LV_WRITEREFV) {
             // Same copy, one per slot of the struct being written, preceded by a decrement for
-            // each of those slots that holds a reference, which the bitmask says which are.
+            // each of those slots that holds a reference.
             if (op == LV_WRITEREFV) {
-                auto bitmask = BitMaskForRefStruct(type);
                 rc_tag = cat("overwrite:", RcLvalKindName());
                 for (int i = 0; i < width; i++)
-                    if ((1 << i) & bitmask) GenDecRef(cb, Lval(i, type));
+                    if (IsRefNil(SlotType(type, i)->t)) GenDecRef(cb, Lval(i, type));
                 rc_tag.clear();
             }
             for (int i = 0; i < width; i++)
@@ -833,7 +851,7 @@ struct CodeGenLval : virtual CodeGenBase {
             if (IsStruct(indexing->object->exptype->t)) {
                 // This generates an LVAL producing OP which is then indexed below and turned into another LVAL!
                 GenAssignLvalRec(indexing->object, offset, take_temp, type, true);
-                Gen(indexing->index, 1);
+                GenStructIndex(indexing->index);
                 TakeTemp(1, true);
             } else {
                 Gen(indexing->object, 1);
@@ -928,15 +946,13 @@ struct CodeGenLval : virtual CodeGenBase {
     // appended, so a side effect on the string being appended to lands before the append, as
     // it did when the right hand side was a value of its own.
     void GenStringAppend(const Node *lval, const Node *rhs, size_t retval) {
-        node_small_vector ops;
-        FlattenConcat(rhs, ops);
-        GenStringAppendOps(lval, ops, retval);
+        GenStringAppendOps(lval, FlattenConcat(rhs), retval);
     }
 
     // The pieces stay on the temp stack for the assignment to take, the way a right hand side
     // it generated itself would, so the list of them is only handed over once they are all
     // there: generating one may append to a string of its own.
-    void GenStringAppendOps(const Node *lval, const node_small_vector &ops, size_t retval) {
+    void GenStringAppendOps(const Node *lval, const ConcatOperands &ops, size_t retval) {
         vector<AppendOp> pieces;
         int values = 0;
         // A string on the stack the appends may find to be the one they append to: a borrow,
@@ -996,8 +1012,7 @@ struct CodeGenLval : virtual CodeGenBase {
         // `s = s + ..` is `s += ..`, which appends in place, see GenStringAppend.
         if (node.left->exptype->t == V_STRING) {
             if (auto idr = Is<IdentRef>(node.left)) {
-                node_small_vector ops;
-                FlattenConcat(node.right, ops);
+                auto ops = FlattenConcat(node.right);
                 auto first = Is<IdentRef>(ops[0]);
                 if (ops.size() > 1 && first && first->sid == idr->sid) {
                     ops.erase(0);
@@ -1074,7 +1089,7 @@ struct CodeGenLval : virtual CodeGenBase {
         if (node.frame) {
             GenPushVar(1, node.this_sid->type, node.this_sid->Idx(),
                        node.this_sid->used_as_freevar);
-            auto &sfield = node.this_sid->type->udt->sfields[node.field_idx];
+            auto &sfield = node.this_sid->type->udt->sfields[node.FieldIndex()];
             // The marker is the var right after this one.
             auto lab = EmitJumpIfSetThisFrame(true, sfield.slot + ValWidth(sfield.type));
             Gen(node.child, 1);
