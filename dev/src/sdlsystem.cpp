@@ -19,6 +19,8 @@
 #include "lobster/sdlinterface.h"
 #include "lobster/glinterface.h"
 
+#include <deque>
+
 #ifdef _WIN32
     #define VC_EXTRALEAN
     #define WIN32_LEAN_AND_MEAN
@@ -686,7 +688,238 @@ void FrameSleep(double secs) {
     if (left > 0.0) SDL_DelayPrecise((uint64_t)(left * 1000000000.0));
 }
 
+// The input feed: a program run with LOBSTER_INPUT_FEED=<file> takes keys, mouse, a gamepad and
+// screenshots from the lines another program appends to that file, through the same events real
+// devices send, so a test or an agent can play a window it doesn't own the keyboard or mouse of
+// (a headless display, another person's machine) and the program needs no code for it. With
+// LOBSTER_INPUT_LOG=<file>, each line done is appended there with the frame it was done in, so
+// the writer knows when its input has landed. One command a line:
+//   frames <n>            do the next lines n frames later
+//   key <name> down|up    a key, by its SDL name (a, space, escape, return, left shift, f1)
+//   text <utf-8>          typed text (the rest of the line)
+//   move <x> <y>          the mouse to this pixel of the window
+//   button <n> down|up    a mouse button (1 left, 2 middle, 3 right)
+//   wheel <notches>       the mouse wheel (up is positive)
+//   pad on|off            plug in (or pull out) a gamepad
+//   pad <name> down|up    a gamepad button, by its SDL name (a, b, x, y, start, back, dpup, leftshoulder)
+//   axis <i> <value>      a gamepad axis (leftx lefty rightx righty: -1 to 1, the triggers 4 and 5: 0 to 1)
+//   shot <file.png>       a screenshot of the next frame drawn
+//   say <text>            nothing, only the line in the log
+static struct InputFeed {
+    bool checked = false;
+    FILE *in = nullptr;
+    FILE *log = nullptr;
+    string partial;
+    std::deque<string> lines;
+    int wait_until = 0;
+    vector<string> shots;
+    SDL_JoystickID pad_id = 0;
+    SDL_Joystick *pad = nullptr;
+} feed;
+
+static void FeedLog(string_view what) {
+    if (!feed.log) return;
+    auto s = cat("frame ", frames, ": ", what, "\n");
+    fwrite(s.data(), 1, s.size(), feed.log);
+    fflush(feed.log);
+}
+
+static void FeedPadOff() {
+    if (!feed.pad) return;
+    SDL_CloseJoystick(feed.pad);
+    SDL_DetachVirtualJoystick(feed.pad_id);
+    feed.pad = nullptr;
+    feed.pad_id = 0;
+}
+
+static string FeedDo(const string &line) {
+    std::istringstream ss(line);
+    string cmd;
+    ss >> cmd;
+    string rest;
+    std::getline(ss >> std::ws, rest);
+    auto words = [&]() {
+        vector<string> w;
+        std::istringstream rs(rest);
+        string x;
+        while (rs >> x) w.push_back(x);
+        return w;
+    };
+    auto updown = [](const string &s, bool &down) {
+        if (s == "down") { down = true; return true; }
+        if (s == "up") { down = false; return true; }
+        return false;
+    };
+    auto window_id = _sdl_window ? SDL_GetWindowID(_sdl_window) : 0;
+    if (cmd.empty() || cmd[0] == '#' || cmd == "say") return "";
+    if (cmd == "frames") {
+        feed.wait_until = frames + std::max(0, atoi(rest.c_str()));
+        return "";
+    }
+    if (cmd == "shot") {
+        if (rest.empty()) return "shot needs a file";
+        feed.shots.push_back(rest);
+        return "";
+    }
+    if (cmd == "text") {
+        textinput.text += rest;
+        return "";
+    }
+    auto w = words();
+    if (cmd == "key") {
+        bool down;
+        // The name is all but the last word, which may have spaces in it (left shift).
+        if (w.size() < 2 || !updown(w.back(), down)) return "key <name> down|up";
+        string name;
+        for (size_t i = 0; i + 1 < w.size(); i++) name += (i ? " " : "") + w[i];
+        auto key = SDL_GetKeyFromName(name.c_str());
+        if (key == SDLK_UNKNOWN) return "no key called " + name;
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.timestamp = SDL_GetTicksNS();
+        e.key.windowID = window_id;
+        e.key.key = key;
+        e.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+        e.key.down = down;
+        SDL_PushEvent(&e);
+        return "";
+    }
+    if (cmd == "move") {
+        if (w.size() != 2) return "move <x> <y>";
+        auto p = double2(atof(w[0].c_str()), atof(w[1].c_str())) / inputscale;
+        auto was = fingers[0].mousepos / inputscale;
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.timestamp = SDL_GetTicksNS();
+        e.motion.windowID = window_id;
+        e.motion.x = (float)p.x;
+        e.motion.y = (float)p.y;
+        e.motion.xrel = was.x < 0 ? 0.0f : (float)(p.x - was.x);
+        e.motion.yrel = was.y < 0 ? 0.0f : (float)(p.y - was.y);
+        SDL_PushEvent(&e);
+        return "";
+    }
+    if (cmd == "button") {
+        bool down;
+        if (w.size() != 2 || !updown(w[1], down)) return "button <n> down|up";
+        auto p = fingers[0].mousepos / inputscale;
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.timestamp = SDL_GetTicksNS();
+        e.button.windowID = window_id;
+        e.button.button = (Uint8)atoi(w[0].c_str());
+        e.button.down = down;
+        e.button.clicks = 1;
+        e.button.x = (float)std::max(0.0, p.x);
+        e.button.y = (float)std::max(0.0, p.y);
+        SDL_PushEvent(&e);
+        return "";
+    }
+    if (cmd == "wheel") {
+        if (w.size() != 1) return "wheel <notches>";
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = SDL_EVENT_MOUSE_WHEEL;
+        e.wheel.timestamp = SDL_GetTicksNS();
+        e.wheel.windowID = window_id;
+        e.wheel.y = (float)atof(w[0].c_str());
+        e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+        SDL_PushEvent(&e);
+        return "";
+    }
+    if (cmd == "pad") {
+        if (w.size() == 1 && w[0] == "off") {
+            FeedPadOff();
+            return "";
+        }
+        if (w.size() == 1 && w[0] == "on") {
+            if (feed.pad) return "";
+            SDL_VirtualJoystickDesc desc;
+            SDL_INIT_INTERFACE(&desc);
+            desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            desc.name = "Lobster input feed pad";
+            feed.pad_id = SDL_AttachVirtualJoystick(&desc);
+            if (!feed.pad_id) return cat("no virtual gamepad: ", SDL_GetError());
+            feed.pad = SDL_OpenJoystick(feed.pad_id);
+            if (!feed.pad) return cat("no virtual gamepad: ", SDL_GetError());
+            // A trigger at rest is at the bottom of its range, not the middle.
+            SDL_SetJoystickVirtualAxis(feed.pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            SDL_SetJoystickVirtualAxis(feed.pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            return "";
+        }
+        bool down;
+        if (w.size() != 2 || !updown(w[1], down)) return "pad on|off, or pad <button> down|up";
+        if (!feed.pad) return "no pad: pad on first";
+        auto b = SDL_GetGamepadButtonFromString(w[0].c_str());
+        if (b == SDL_GAMEPAD_BUTTON_INVALID) return "no pad button called " + w[0];
+        SDL_SetJoystickVirtualButton(feed.pad, b, down);
+        return "";
+    }
+    if (cmd == "axis") {
+        if (w.size() != 2) return "axis <i> <value>";
+        if (!feed.pad) return "no pad: pad on first";
+        auto i = atoi(w[0].c_str());
+        if (i < 0 || i >= SDL_GAMEPAD_AXIS_COUNT) return "no axis " + w[0];
+        auto v = std::clamp(atof(w[1].c_str()), -1.0, 1.0);
+        // The triggers' 0 to 1 is the whole range of the joystick axis under them.
+        auto raw = i >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? v * 65535.0 - 32768.0 : v * 32767.0;
+        SDL_SetJoystickVirtualAxis(feed.pad, i, (Sint16)std::clamp(raw, -32768.0, 32767.0));
+        return "";
+    }
+    return "no command " + cmd;
+}
+
+// Takes the lines written since the last frame and does those that are due.
+static void InputFeedFrame() {
+    if (!feed.checked) {
+        feed.checked = true;
+        auto in = SDL_getenv("LOBSTER_INPUT_FEED");
+        if (in && *in) {
+            feed.in = fopen(in, "rb");
+            if (!feed.in) LOG_ERROR("LOBSTER_INPUT_FEED: can't open ", in);
+            auto log = SDL_getenv("LOBSTER_INPUT_LOG");
+            if (log && *log) feed.log = fopen(log, "ab");
+        }
+    }
+    if (!feed.in) return;
+    char buf[4096];
+    clearerr(feed.in);
+    for (;;) {
+        auto n = fread(buf, 1, sizeof(buf), feed.in);
+        if (!n) break;
+        feed.partial.append(buf, n);
+    }
+    for (size_t nl; (nl = feed.partial.find('\n')) != string::npos;) {
+        auto line = feed.partial.substr(0, nl);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        feed.lines.push_back(line);
+        feed.partial.erase(0, nl + 1);
+    }
+    while (!feed.lines.empty() && frames >= feed.wait_until) {
+        auto line = feed.lines.front();
+        feed.lines.pop_front();
+        auto err = FeedDo(line);
+        FeedLog(err.empty() ? line : cat("error: ", line, ": ", err));
+    }
+}
+
+// Screenshots asked for are taken of the frame just drawn, before it is shown.
+static void InputFeedShots() {
+    if (feed.shots.empty()) return;
+    for (auto &s : feed.shots) {
+        auto ok = ScreenShot(s, int2(0));
+        FeedLog(cat(ok ? "shot done: " : "error: shot failed: ", s));
+    }
+    feed.shots.clear();
+}
+
 bool SDLFrame() {
+    if (has_display && !minimized) InputFeedShots();
     if (minimized) {
         SDL_Delay(100);  // save CPU/battery
     } else if (has_display) {
@@ -736,6 +969,8 @@ bool SDLFrame() {
     if (!cursor) clearfingers(false);
 
     bool closebutton = false;
+
+    InputFeedFrame();
 
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
