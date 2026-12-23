@@ -128,7 +128,8 @@ static const pair<string_view, string_view> goldens[] = {
     // g on the line before (5) is called with it.
     { "print(g\n(5))\nprint(g\n  (5))\n", "print(g\n(5))\nprint(g\n      (5))\n" },
     { "print(a \nor b)\n", "print(a\n      or b)\n" },
-    { "print(g\n// c\n(5))\nprint(g\n  // c\n(5))\n", "print(g\n// c\n(5))\nprint(g\n      // c\n      (5))\n" },
+    // A comment between them is whitespace (upstream 95346ae), so g takes (5) as a spaced argument.
+    { "print(g\n// c\n(5))\nprint(g\n  // c\n(5))\n", "print(g\n      // c\n      (5))\nprint(g\n      // c\n      (5))\n" },
     // A line break in a string's interpolation, in brackets.
     { "print \"{two(1,\n2)}\"\n", "print \"{two(1,\n2)}\"\n" },
     // A name that's both an enum value and a function: a space after it calls it.
@@ -145,7 +146,7 @@ static const pair<string_view, string_view> goldens[] = {
     { "print(if a:\n1\nelse:\n2\n)\n", "print(if a:\n          1\n      else:\n          2\n)\n" },
     // Comments.
     { "let e = 1 /*/ x */ + 2\n", "let e = 1 /*/ x */ + 2\n" },
-    { "print(g/* c */(1))\n", "print(g/* c */(1))\n" },
+    { "print(g/* c */(1))\n", "print(g /* c */ (1))\n" },
     { "print(\n  /* c */ 1)\n", "print(\n    /* c */ 1)\n" },
     { "two(16 /* h */, 0)\nf(/* c */ 1)\nf(1 /* d */)\n",
       "two(16 /* h */, 0)\nf(/* c */ 1)\nf(1 /* d */)\n" },
@@ -163,8 +164,7 @@ static const pair<string_view, string_view> goldens[] = {
     // Type arguments with a space are normalised, as a space there doesn't decide anything here.
     { "let w:Two<int, int> = Two <int, int> { 1, 2 }\nlet e = [] :: Two <int, int>\n",
       "let w:Two<int, int> = Two<int, int> { 1, 2 }\nlet e = []::Two<int, int>\n" },
-    // Type arguments glued to a comment, and a variable named like a namespace.
-    { "def p<T>(v): return v\np/* c */<int>(1)\n", "def p<T>(v): return v\np/* c */<int>(1)\n" },
+    // A variable named like a namespace.
     { "let tcp = q\nprint(tcp .x)\n", "let tcp = q\nprint(tcp .x)\n" },
     // The parameters of a function value.
     { "t(1)(x:int): x\nfor([ 1 ])(e:int, j:int): e\n", "t(1) (x:int): x\nfor([ 1 ]) (e:int, j:int): e\n" },
@@ -179,6 +179,8 @@ static const string_view refusals[] = {
     "a /* no end",
     "let = 1\n",
     "/* c */ a = 1\n",
+    // A comment is whitespace, so < after one is a comparison, not type arguments (upstream 95346ae).
+    "def p<T>(v): return v\np/* c */<int>(1)\n",
     "print(no_such_name)\n",
     string_view("a = 1\0b\n", 8),
 };
