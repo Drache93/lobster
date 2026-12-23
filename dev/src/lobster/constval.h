@@ -108,7 +108,7 @@ ValueType Negate::ConstVal(TypeCheckBase *tc, VTValue &val) const {
 }
 
 ValueType IsType::ConstVal(TypeCheckBase *tc, VTValue &val) const {
-    if (child->SideEffectRec() || child->MayTrapRec()) return V_VOID;
+    if (child->MustEvaluate()) return V_VOID;
     bool unknown;
     return ConstVal(tc, val, unknown);
 }
@@ -135,6 +135,8 @@ ValueType IsType::ConstVal(TypeCheckBase *tc, VTValue &val, bool &unknown) const
     // this is compile-time true regardless of what subclasses exist, provided
     // a possibly nil value is also matched by a nilable tested type.
     auto is_static_super = ce->Equal(*te) ||
+                           (ce->t == V_TYPEID && te->t == V_TYPEID &&
+                            tc->ConvertsTo(ce, te, CF_NONE)) ||
                            (((ce->t == V_CLASS && te->t == V_CLASS) ||
                              (IsStruct(ce->t) && IsStruct(te->t))) &&
                             SuperDistance(te->udt, ce->udt) >= 0);
@@ -201,14 +203,6 @@ ValueType ToFloat::ConstVal(TypeCheckBase *tc, VTValue &val) const {
     assert(t == V_INT);
     val = VTValue((double)val.i);
     return V_FLOAT;
-}
-
-ValueType ToInt::ConstVal(TypeCheckBase *tc, VTValue &val) const {
-    auto t = child->ConstVal(tc, val);
-    if (t == V_VOID) return t;
-    assert(t == V_FLOAT);
-    val = VTValue((iint)val.f);
-    return V_INT;
 }
 
 ValueType ToBool::ConstVal(TypeCheckBase *tc, VTValue &val) const {

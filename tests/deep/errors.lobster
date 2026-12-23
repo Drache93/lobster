@@ -118,6 +118,9 @@ def errors_tests():
     // A switch without default on an enum value outside the enum's cases.
     expect_error("enum e:\n    e_a\nlet v = e(9)\nlet r = switch v:\n    case e_a: 1\nreturn r",
                  "out of range of possible values in switch")
+    expect_error("enum e:\n    e_a\ndef choose(v:e):\n    return switch v:\n        case e_a: 1\n" +
+                 "def ignore(x:int): return 7\nreturn ignore(choose(e(9)))",
+                 "out of range of possible values in switch")
     // An `out_of_range` case takes the place of that error and handles the value instead.
     let oret, oerr = compile_run_code(
         "enum e:\n    e_a\nlet v = e(9)\nreturn switch v:\n    case e_a: \"a\"\n" +
@@ -131,6 +134,9 @@ def errors_tests():
     expect_error("let x = 1\nx = 2\nreturn x", "constant")
     expect_error("var x = 1\nx = \"s\"\nreturn x", "error")
     expect_error("return 1 +", "error")
+    // An inferred vector element cannot contain the vector itself.
+    expect_error("let a = []\na.push(a)\nreturn 0", "requires type")
+    expect_error("let a = []\nlet b = []\na.push(b)\nb.push(a)\nreturn 0", "requires type")
     // A promotion only survives a branching statement if every path that can
     // reach the code after it establishes it.
     expect_error("class N:\n    v = 1\nvar a:N? = nil\n" +
@@ -150,11 +156,26 @@ def errors_tests():
     expect_error("class N:\n    v = 1\nvar a:N? = N \{\}\n" +
                  "if a:\n    while rnd(2):\n        a = nil\n    return a.v\nreturn 0",
                  "dereferencing nillable")
+    // A break lets a branch ending in an unconditional loop fall through.
+    expect_error("class N:\n    x = 1\ndef get(n:N?):\n    if not n:\n        while true: break\n" +
+                 "    return n.x\nreturn get(N \{\})", "dereferencing nillable")
     // A call to a specialization typechecked for an earlier call replays its writes
     // against this call's promotions.
     expect_error("class N:\n    v = 1\nvar a:N? = N \{\}\ndef f(): a = nil\n" +
                  "if a: f()\na = N \{\}\nif a:\n    f()\n    return a.v\nreturn 0",
                  "dereferencing nillable")
+    expect_error("var a, b, c = 1, 2, 3\na, b, c = 4, 5\nreturn a", "returns 2 values, 3 needed")
+    // The right hand side runs before the target is read.
+    let clear_receiver = "class N:\n    v = 1\nvar a:N? = N \{\}\n" +
+                         "def clear():\n    a = nil\n    return 3\n"
+    expect_error(clear_receiver + "if a: a.v = clear()\nreturn 0", "after evaluating the right hand side")
+    expect_error(clear_receiver + "if a: a.v += clear()\nreturn 0", "after evaluating the right hand side")
+    expect_error(clear_receiver + "let b = [0, 1]\nif a: b[a.v] = clear()\nreturn 0",
+                 "after evaluating the right hand side")
+    expect_error(clear_receiver + "let b = [0, 1]\ndef idx(): return a.v\n" +
+                 "if a: b[idx()] |= clear()\nreturn 0", "after evaluating the right hand side")
+    expect_error("var s:string? = \"a\"\ndef clear():\n    s = nil\n    return \"b\"\n" +
+                 "if s: s += clear()\nreturn 0", "after evaluating the right hand side")
     // A write thru a variable that was assigned the object drops the promotion of the
     // object's field (see tests/errors/flow_var_alias.lobster), also when the variable may
     // hold something else by then, and when it got the object from a multiple assignment.
@@ -247,6 +268,10 @@ def errors_tests():
     expect_error("break\nreturn 1", "must occur inside")
     // A struct cannot contain itself.
     expect_error("struct s:\n    n:s\nreturn 1", "self-referential")
+    // A component-wise comparison needs a result struct with one int per slot.
+    expect_error("struct S:\n    a:int\n    b:int\n    c:int\n    d:int\n    e:int\n" +
+                 "let s = S \{ 1, 2, 3, 4, 5 \}\nreturn s < s",
+                 "no suitable struct of int type of size 5")
     // Unknown fields, and wrong argument counts.
     expect_error("class c:\n    x = 1\nreturn (c \{\}).y", "does not have field")
     expect_error("def f(a, b): return a\nreturn f(1)", "takes 1 argument")
@@ -283,6 +308,9 @@ def errors_tests():
                  "(x:function) -> function`")
     // Ints don't implicitly convert to enums.
     expect_error("def f(b:bool): return b\nreturn f(2)", "error")
+    // A mutable alias would let arbitrary integers be written into a vector of enums.
+    expect_error("let a = [ true ]\nlet b:[int] = a\nb.push(37)\nreturn a",
+                 "requires type `[int]`, got `[bool]`")
     // A void function call cannot be used as a value.
     expect_error("def f() -> void: return\nreturn \"\{f()\}\"", "requires 1")
     // Nor can an expression that never completes define or assign anything: a call to a
@@ -300,6 +328,15 @@ def errors_tests():
     // The same for a later argument of the same call (see lifetime.lobster), but a write
     // while an operand of the same expression borrows the location is an error.
     expect_error("let v = [ \"a\" + \"\" ]\nreturn v[0] + v.pop()", "borrows it")
+
+    // The first value needs an incref. The 65th must not inherit it from bit zero.
+    let vars = concat_string(map(65) i: "v{i}", ", ")
+    let middle = concat_string(map(63) i: string(i), ", ")
+    let init = "let {vars} = \"s\", {middle}, "
+    let refs, referr = compile_run_code(init + "[1]\nreturn reference_count(v64)", [])
+    test_eq(referr, nil)
+    test_eq(refs, "0")
+    expect_error(init + "\"s\"\nreturn v64", "too many return values")
 
     // A `member` initializer is the field's default, so it runs wherever the
     // class is constructed and cannot use the object or the method's locals.
@@ -328,6 +365,13 @@ def errors_tests():
     expect_error("class C:\n    def m():\n        member x = 1\n        return x\n" +
                  "    def other():\n        return x\nreturn C \{\}.other()",
                  "declared by a `member` in `m`")
+    // An optional vector parameter still cannot widen an alias, including one
+    // inside a fresh outer vector.
+    let classes = "class A:\n    a = 1\nclass B : A\n    b = 2\nlet bs = [ B \{\} ]\n"
+    expect_error(classes + "def f(v:[A]?): (assert v).push(A \{\})\nf(bs)\nreturn bs",
+                 "requires type `[A]?`, got `[B]`")
+    expect_error(classes + "def f(v:[[A]]?): (assert v)[0].push(A \{\})\nf([bs])\nreturn bs",
+                 "requires type `[[A]]?`, got `[[B]]`")
     // Once a class has a constructor function, plain {} construction elsewhere
     // is disallowed.
     expect_error("class C:\n    a:int\nconstructor C(n:int):\n    return C \{ n \}\n" +
@@ -336,6 +380,10 @@ def errors_tests():
     expect_error("let a = 1\nreturn a()", "doesn\'t have a function type")
     // struct types cannot be made nilable.
     expect_error("struct S:\n    s:string\nlet z = nil::S\nreturn 1", "nillable")
+    // Equal slot layouts don't make mutable vectors interchangeable.
+    expect_error("struct S:\n    x:int\nstruct T : S\nlet a = [ T \{ 1 \} ]\n" +
+                 "let b:[S] = a\nb.push(S \{ 2 \})\nreturn a",
+                 "requires type `[S]`, got `[T]`")
     // A struct with more fields than the one wanted is never shortened for you,
     // not for a function and not to pick an overload of a builtin.
     expect_error("import vec\ndef f(v:int2): return v.x\nreturn f(int3 \{ 1, 2, 3 \})",
@@ -380,6 +428,11 @@ def errors_tests():
     expect_error("def f(v:[typeid]): v.push(typeof int)\nlet v = [ typeof float ]\nf(v)\n" +
                  "return v", "requires type `[typeid]`, got `[typeid<float>]`")
     expect_error("let t:typeid<int, float> = typeof int\nreturn t", "takes a single type")
+    // An alias cannot add nil or a different class to a mutable vector.
+    expect_error("let a = [ \"x\" ]\nlet b:[string?] = a\nb[0] = nil\nreturn a",
+                 "requires type `[string?]`, got `[string]`")
+    expect_error(tidclasses + "let a:[S?] = [ S \{\} ]\nlet b:[B?] = a\nb[0] = B \{\}\nreturn a",
+                 "requires type `[B?]`, got `[S?]`")
 
     // Declaring a variable or function with the same name as a namespace (or
     // declaring a namespace over an existing declaration) is an error, since
@@ -427,6 +480,15 @@ def errors_tests():
     expect_error("return (assert false) is bool", "assertion failed")
     expect_error("var z = 0\nz = 0\n1 / z\nreturn 1", "division by zero")
     expect_error("let v = [ 1 ]\nv[5]\nreturn 1", "out of range")
+
+    // A nested condition can only promote what is still true on every path into the branch.
+    expect_error("class N:\n    v = 1\nvar x:N? = nil\n" +
+                 "def clear():\n    x = nil\n    return true\n" +
+                 "if not (x != nil and clear()): return 0\nreturn x.v",
+                 "dereferencing nillable")
+    expect_error("class N:\n    v = 1\nlet x:N? = nil\n" +
+                 "if (x and x.v) or rnd(2): return x.v\nreturn 0",
+                 "dereferencing nillable")
 
     // Malformed float exponents and out-of-range unicode_to_string codepoints.
     expect_error("return 1.5e+", "float exponent has no digits")

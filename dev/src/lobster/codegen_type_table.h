@@ -20,8 +20,8 @@ namespace lobster {
 
 struct CodeGenTypeTable : virtual CodeGenBase {
     map<small_vector<type_elem_t, 2>, type_elem_t> type_lookup;  // Wasteful, but simple.
-    map<iint, type_elem_t> default_ints_lookup;
-    map<double, type_elem_t> default_floats_lookup;
+    using DefaultBits = std::array<type_elem_t, 2>;
+    map<DefaultBits, type_elem_t> default_lookup;
     map<small_vector<type_elem_t, 3>, type_elem_t> default_aggregate_lookup;
     map<vector<type_elem_t>, type_elem_t> packed_fields_lookup;
 
@@ -44,21 +44,13 @@ struct CodeGenTypeTable : virtual CodeGenBase {
     }
 
     type_elem_t PushDefaultValue(ValueType vt, VTValue val) {
-        // Either is its 64 bits as the entries they take.
-        switch (vt) {
-            case V_INT: {
-                auto iv = val.i;
-                return Intern(default_ints_lookup, iv, (type_elem_t *)&iv,
-                              (type_elem_t *)(&iv + 1));
-            }
-            case V_FLOAT: {
-                auto fv = val.f;
-                return Intern(default_floats_lookup, fv, (type_elem_t *)&fv,
-                              (type_elem_t *)(&fv + 1));
-            }
-            default:
-                return (type_elem_t)0;
-        }
+        if (vt != V_INT && vt != V_FLOAT) return (type_elem_t)0;
+        // Defaults are raw slots. Comparing the bits distinguishes signed zeros and
+        // gives NaNs a well-defined ordering in the lookup.
+        DefaultBits bits;
+        static_assert(sizeof(bits) == sizeof(val));
+        memcpy(bits.data(), &val, sizeof(val));
+        return Intern(default_lookup, bits, bits.begin(), bits.end());
     }
 
     // The constant a field default is, which for a typeid is only known once its type has a
@@ -324,7 +316,7 @@ struct CodeGenTypeTable : virtual CodeGenBase {
                 // A vtable is only of use to a value that carries its dynamic type, which
                 // a struct does only in an abstract struct family.
                 tt.push_back((type_elem_t)(type->t == V_CLASS || root ? udt->vtable_start : -1));
-                tt.push_back((type_elem_t)(type->t == V_CLASS ? 0 : ComputeBitMask(*udt)));
+                tt.push_back((type_elem_t)(type->t == V_STRUCT_R ? BitMaskForRefStruct(type) : 0));
                 tt.push_back(!udt->ssuperclass
                     ? (type_elem_t)-1
                     : GetTypeTableOffset(&udt->ssuperclass->thistype));
@@ -467,10 +459,10 @@ struct CodeGenTypeTable : virtual CodeGenBase {
         }
     }
 
-    void Generate(const TypeOf &node, size_t /*retval*/) {
+    void Generate(const TypeOf &node, size_t retval) {
         // This is typically a TypeAnnotation or IdentRef, but
         // the IdentRef can also have been folded into various constants.
-        EmitPushInt(GetTypeTableOffset(node.child->exptype));
+        if (retval) EmitPushInt(GetTypeTableOffset(node.child->exptype));
     }
 };
 

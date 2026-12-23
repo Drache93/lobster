@@ -150,7 +150,12 @@ struct TypeCheckConstructors : virtual TypeCheckBase {
         // A superclass must be complete first: field defaults get checked
         // against superclass field types below, and dispatch code relies on
         // superclasses being complete.
-        if (udt.ssuperclass) EnsureUDTChecked(*udt.ssuperclass, errn);
+        if (udt.ssuperclass) {
+            EnsureUDTChecked(*udt.ssuperclass, errn);
+            // Completing an abstract struct checks all its family members, including
+            // this one if it was declared before the root was fully defined.
+            if (udt.state == UDTState::CHECKED) return;
+        }
         udts_in_progress.push_back(&udt);
         // The stored defaultval gets its constant values extracted by codegen
         // for the VM (de)serializers, which needs the resolved constructor
@@ -189,6 +194,7 @@ struct TypeCheckConstructors : virtual TypeCheckBase {
             // itself doesn't say which specialization it was being resolved for.
             SymbolTable::ResolveScope rs(
                 st, { .what = "default value of field", .udt = &udt, .name = f.id->name });
+            assert(!sfield.defaultval);
             sfield.defaultval = clone_default(f.gdefaultval.get());
             if (!sfield.type.Null()) {
                 // Type was specified explicitly or CFType succeeded, we are done.
@@ -292,7 +298,9 @@ struct TypeCheckConstructors : virtual TypeCheckBase {
         // constructs this one) can still have fields with types to be inferred from them,
         // and can't be laid out without.
         if (udt.family_root) {
-            for (auto m : st.udttable) {
+            // Checking a member's defaults can append specializations to udttable.
+            for (size_t mi = 0; mi < st.udttable.size(); mi++) {
+                auto m = st.udttable[mi];
                 if (m->family_root != udt.family_root) continue;
                 if (m != &udt) EnsureUDTChecked(*m, errn);
                 for (auto [i, sfield] : enumerate(m->sfields)) {
@@ -438,6 +446,11 @@ struct TypeCheckConstructors : virtual TypeCheckBase {
             }
             g = &pb->udt->g;
             ctype = { &pb->udt->thistype };
+        }
+        // The type of T {} and of an unqualified {} is only known here.
+        if (g->is_abstract) {
+            ErrorAlways(node, "cannot instantiate abstract class/struct ", Q(g->name));
+            return give_up();
         }
         auto constructor = ResolveAutoConstructor(&node, g, ctype, true);
         if (!constructor) return give_up();

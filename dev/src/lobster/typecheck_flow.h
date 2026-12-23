@@ -48,12 +48,20 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         TypeRef tleft, tright;
         TypeCheckAndOrSub(ao.left, Is<Or>(ao), true, tleft);
         auto flowstart = CheckFlowTypeChanges(Is<And>(ao), ao.left);
+        auto left_end = flowstack.size();
         TypeCheckAndOrSub(ao.right, only_true_type, reqret, tright);
+        // Replaying the left condition alone would undo a write by the right,
+        // e.g. `x != nil and clear_x()`. Save only the exceptional cases.
+        changed_left_flow.erase(&ao);
+        for (auto i = flowstart; i < left_end; i++) {
+            if (!flowstack[i].demoted_by) continue;
+            changed_left_flow[&ao].assign(flowstack.begin() + flowstart, flowstack.begin() + left_end);
+            break;
+        }
         CleanUpFlow(flowstart);
         if (only_true_type && Is<And>(ao)) {
             ao.exptype = tright;
-            ao.lt = ao.right->lt;
-            DecBorrowers(ao.left->lt, ao);
+            ao.lt = LifetimeUnion(ao.left, ao.right, true);
         } else {
             // A nil (or a variable initialized from an untyped nil) whose element type is
             // still unbound arrives here as that element type (see TypeCheckAndOrSub), which
@@ -84,6 +92,19 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
                 ao.exptype = &st.default_bool_type->thistype;
                 ao.lt = LT_ANY;
             } else {
+                // A vector result aliases the selected operand. Only a fresh vector
+                // can take a wider element type. The left side of `and` can only
+                // contribute nil, never a vector.
+                if (ao.exptype->ElementIfNil()->t == V_VECTOR) {
+                    auto check_vector = [&](Node *n, TypeRef type) {
+                        while (auto a = Is<And>(n)) n = a->right;
+                        auto cf = Is<VectorConstructor>(n) ? CF_COVARIANT : CF_NONE;
+                        if (!ConvertsTo(type, ao.exptype, cf))
+                            RequiresError(TypeName(ao.exptype), type, *n, "", ao.Name());
+                    };
+                    if (Is<Or>(ao)) check_vector(ao.left, tleft);
+                    check_vector(ao.right, tright);
+                }
                 ao.lt = LifetimeUnion(ao.left, ao.right, Is<And>(ao));
             }
         }
@@ -121,6 +142,13 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
     }
 
     Lifetime LifetimeUnion(Node *&a, Node *&b, bool is_and) {
+        // The left side of and contributes at most nil. Even when both operands
+        // are owned, only the right one can pass ownership to the result.
+        if (is_and) {
+            AdjustLifetime(a, LT_BORROW);
+            DecBorrowers(a->lt, *a);
+            return b->lt;
+        }
         if (a->lt == b->lt) {
             DecBorrowers(b->lt, *b);
             return a->lt;
@@ -131,17 +159,10 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         } else if (b->lt == LT_ANY && a->lt >= LT_BORROW) {
             // Same.
             return a->lt;
-        } else if (is_and && a->lt >= LT_BORROW && b->lt >= LT_BORROW) {
-            // var_a and var_b never results in var_a.
-            DecBorrowers(a->lt, *a);
-            return b->lt;
         } else {
-            // If it is an and we want to borrow the lhs since it will never be used.
-            // Otherwise default to LT_KEEP for everything.
             // FIXME: for cases where both sides are >= LT_BORROW (in an if-then) we'd like to
             // combine both lifetimes into one, but we currently can't represent that.
-            AdjustLifetime(a, is_and ? LT_BORROW : LT_KEEP);
-            if (is_and) DecBorrowers(a->lt, *a);
+            AdjustLifetime(a, LT_KEEP);
             AdjustLifetime(b, LT_KEEP);
             return LT_KEEP;
         }
@@ -278,6 +299,7 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         TypeCheckCondition(node.condition, &node, "while");
         EnterLoop();
         TypeCheckBranch(true, node.condition, node.wbody, 0);
+        node.has_break = scopes.back().loop_flow.back().has_break;
         LeaveLoop();
         return VoidNode(node);
     }
@@ -285,8 +307,7 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
     Node *Check(For &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
         TT(node.iter, 1, LT_BORROW);
         auto itertype = node.iter->exptype;
-        if (itertype->t == V_INT) {}
-        else if (itertype->t == V_STRING)
+        if (itertype->t == V_INT || itertype->t == V_STRING)
             itertype = type_int;
         else if (itertype->t == V_VECTOR)
             itertype = itertype->Element();
@@ -346,7 +367,7 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         if (scopes.back().loop_flow.empty())
             Error(node, Q(node.Name()), " must occur inside a ", Q("while"), " or ", Q("for"));
         else
-            RecordLoopFlowExit();
+            RecordLoopFlowExit(Is<Break>(node) != nullptr);
         return VoidNode(node);
     }
 
@@ -447,7 +468,6 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
         if (on_types) {
             auto &dispatch_udt = *ptype->udt;
             dispatch_udt.subudts_dispatched_where = "switch";
-            vector<int> case_picks;
             for (auto udt : dispatch_udt.subudts) {
                 int pick = -1;
                 if (!udt->g.is_abstract) {
@@ -471,15 +491,9 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
                     }
                     if (pick < 0) pick = default_case;
                     if (pick < 0) Error(node, "no case applies to ", Q(udt->name));
+                    else node.type_cases.push_back({ udt, pick });
                 }
-                case_picks.push_back(pick);
             }
-            // FIXME: check here if any vtable entries are equal so we don't need to store
-            // a new one.
-            // Add cases to all vtables.
-            node.vtable_idx = AddDispatchEntries(dispatch_udt, [&](size_t i) {
-                return DispatchEntry{ nullptr, case_picks[i] };
-            })->vtable_idx;
         } else if (default_loc < 0) {
             if (ptype->IsEnum()) {
                 for (auto [i, ev] : enumerate(ptype->e->vals)) {
@@ -624,7 +638,7 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
             auto ic = new IntConstant(node.line, cval.i);
             ic->from = st.default_bool_type->Lookup(cval.i);
             auto intc = ic->TypeCheck(ASTChecker(), 1, {});
-            if (node.child->SideEffectRec() || node.child->MayTrapRec()) {
+            if (node.child->MustEvaluate()) {
                 // must retain side effects and runtime traps.
                 auto seq = new Seq(node.child->line, node.child, intc);
                 seq->exptype = node.exptype;
@@ -657,11 +671,9 @@ bool IfElse::Terminal(TypeCheckBase &tc) const {
 }
 
 bool While::Terminal(TypeCheckBase &tc) const {
-    // NOTE: if wbody is terminal, that does not entail the loop is, since
-    // condition may be false on first iteration.
-    // Instead, it is only terminal if this is an infinite loop.
+    // Only a break targeting this loop can leave it when the condition is always true.
     VTValue val;
-    return condition->ConstVal(&tc, val) != V_VOID && val.i;
+    return !has_break && condition->ConstVal(&tc, val) != V_VOID && val.i;
 }
 
 bool Break::Terminal(TypeCheckBase &) const {

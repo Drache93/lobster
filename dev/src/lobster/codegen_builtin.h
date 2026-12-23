@@ -267,9 +267,9 @@ struct CodeGenBuiltin : virtual CodeGenBase {
             auto x = Reused(base + j, k);
             auto range = SlotVar(base + width + j, k);
             auto zero = IsZero(base + width * 2 + j);
-            auto bias = zero ? Zero(k) : Term(Reused(base + width * 2 + j, k));
-            auto lo = bias;
-            auto hi = zero ? Term(range) : Op(4, "+", std::move(bias), Term(range));
+            auto bias = SlotVar(base + width * 2 + j, k);
+            auto lo = zero ? Zero(k) : Term(Reused(bias.slot, k));
+            auto hi = zero ? Term(range) : BinExpr(k == VK_FLOAT, MOP_ADD, bias, range);
             Fold(e, j, 11, "&&", Op(11, "&&", Op(6, ">=", Term(x), std::move(lo)),
                                               Op(6, "<", Term(x), std::move(hi))));
         }
@@ -330,25 +330,24 @@ struct CodeGenBuiltin : virtual CodeGenBase {
 
     // manhattan(), the sum of the absolute values of the elements, and volume(), the product of
     // them.
-    void EmitManhattan(const Types &args, const Types &rets) {
+    void EmitReduction(const Types &args, const Types &rets, bool volume) {
         auto width = (int)args.size();
         auto base = regso - width;
+        auto k = Kind(args[0]);
+        auto wrap = k == VK_INT && width > 1;
         Expr e = {};
         for (int j = 0; j < width; j++) {
-            auto v = Reused(base + j, Kind(args[j]));
-            Fold(e, j, 4, "+", Abs(v));
+            auto term = volume ? Term(SlotVar(base + j, k)) : Abs(Reused(base + j, k));
+            // With a 64-bit unsigned first operand every step wraps at Lobster's
+            // integer width, even when all components are small C literals.
+            if (!j && wrap) {
+                Parens(term, 2);
+                term.text = cat("(", UType(), ")", term.text);
+                term.prec = 2;
+            }
+            Fold(e, j, volume ? 3 : 4, volume ? "*" : "+", std::move(term));
         }
-        WriteExpr(SlotVar(base, rets[0]), std::move(e));
-    }
-
-    void EmitVolume(const Types &args, const Types &rets) {
-        auto width = (int)args.size();
-        auto base = regso - width;
-        Expr e = {};
-        for (int j = 0; j < width; j++) {
-            Fold(e, j, 3, "*", Term(SlotVar(base + j, Kind(args[j]))));
-        }
-        WriteExpr(SlotVar(base, rets[0]), std::move(e));
+        WriteExpr(SlotVar(base, rets[0]), wrap ? Cast(VK_INT, std::move(e)) : std::move(e));
     }
 
     // The smallest or largest element of a value, folded in a local since every step compares
@@ -399,30 +398,26 @@ struct CodeGenBuiltin : virtual CodeGenBase {
         }
     }
 
-    // floor() and ceiling(), which are the truncation C does plus the step it is off by for a
-    // value on the wrong side of zero. The truncated value lands in the slot the result goes
-    // in, which is a variable of its own from the one the value came in.
-    void EmitFloorCeiling(const Types &args, const Types &rets, bool up) {
+    // The truncated integer and its input occupy separate variables in the same slot.
+    void EmitRounding(const Types &args, const Types &rets, BuiltinCodegen op) {
         auto base = regso - (int)args.size();
         for (int j = 0; j < (int)args.size(); j++) {
             auto v = Reused(base + j, Kind(args[j]));
             auto d = SlotVar(base + j, rets[j]);
             Write(cb, d, Cast(Kind(rets[j]), Term(v)).text, "");
+            if (op == BCG_ROUND) {
+                // Adding 0.5 to the input can round twice near a tie and even change
+                // an exact integer above 2^52. Test the fractional part instead.
+                comment("round");
+                append(cb, "    { double _frac = ", Read(v), " - (double)", Read(d), ";\n");
+                Write(cb, d, cat(Read(d), " + (_frac >= 0.5) - (_frac <= -0.5)"));
+                cb += "    }\n";
+                continue;
+            }
+            auto up = op == BCG_CEILING;
             comment(up ? "ceiling" : "floor");
             Write(cb, d, Op(4, up ? "+" : "-", Term(d),
                             Op(6, up ? ">" : "<", Term(v), Term(d))).text);
-        }
-    }
-
-    // round(), which is the truncation of the value shifted half a step away from zero.
-    void EmitRound(const Types &args, const Types &rets) {
-        auto base = regso - (int)args.size();
-        for (int j = 0; j < (int)args.size(); j++) {
-            auto v = Reused(base + j, Kind(args[j]));
-            auto half = Op(4, "-", Cast(VK_FLOAT, Op(6, ">=", Term(v), Zero(VK_INT))),
-                                   Lit("0.5"));
-            WriteExpr(SlotVar(base + j, rets[j]),
-                      Cast(Kind(rets[j]), Op(4, "+", Term(v), std::move(half))));
         }
     }
 
@@ -436,9 +431,13 @@ struct CodeGenBuiltin : virtual CodeGenBase {
     // div(), which divides two ints as floats.
     void EmitDiv(const Types &args, const Types &rets) {
         auto base = regso - 2;
-        WriteExpr(SlotVar(base, rets[0]),
-                  Op(3, "/", Cast(VK_FLOAT, Term(SlotVar(base, Kind(args[0])))),
-                             Cast(VK_FLOAT, Term(SlotVar(base + 1, Kind(args[1]))))));
+        auto x = Term(SlotVar(base, Kind(args[0])));
+        auto y = Term(SlotVar(base + 1, Kind(args[1])));
+        // As in BinExpr, MSVC rejects a literal zero divisor even after a float cast.
+        auto e = IsZero(base + 1)
+            ? Combine(1, cat(cpp ? "lobster::" : "", "RtFDiv(", x.text, ", ", y.text, ")"), x, y)
+            : Op(3, "/", Cast(VK_FLOAT, std::move(x)), Cast(VK_FLOAT, std::move(y)));
+        WriteExpr(SlotVar(base, rets[0]), e);
     }
 
     // length(): the field of the string or vector, which is not an expression that can wait,
@@ -455,9 +454,10 @@ struct CodeGenBuiltin : virtual CodeGenBase {
     // differently since the C one has a mirror of that header of its own.
     void EmitTypeId(const Types &args, const Types &rets) {
         auto base = regso - 1;
-        auto ref = ReadAs(SlotVar(base, args[0]), VK_REF);
-        Write(cb, SlotVar(base, rets[0]),
-              cat("((", CType(VK_REF), ")", ref, ")->", cpp ? "tti" : "typeinfo"), "");
+        // Both allocated strings and literals (TYPE_ELEM_STRING_CONST) have type string.
+        auto id = args[0] == RTT_STRING ? IntLiteral(TYPE_ELEM_STRING)
+                                        : TypeIdOf(Read(SlotVar(base, args[0])));
+        Write(cb, SlotVar(base, rets[0]), id, "");
         comment("type_id");
     }
 
@@ -531,10 +531,8 @@ struct CodeGenBuiltin : virtual CodeGenBase {
                 EmitNormalize(args, rets);
                 return true;
             case BCG_MANHATTAN:
-                EmitManhattan(args, rets);
-                return true;
             case BCG_VOLUME:
-                EmitVolume(args, rets);
+                EmitReduction(args, rets, nf->def.codegen == BCG_VOLUME);
                 return true;
             case BCG_MIN_OF:
                 EmitMinMaxOf(args, rets, false);
@@ -549,13 +547,9 @@ struct CodeGenBuiltin : virtual CodeGenBase {
                 EmitConvert(args, rets);
                 return true;
             case BCG_FLOOR:
-                EmitFloorCeiling(args, rets, false);
-                return true;
             case BCG_CEILING:
-                EmitFloorCeiling(args, rets, true);
-                return true;
             case BCG_ROUND:
-                EmitRound(args, rets);
+                EmitRounding(args, rets, nf->def.codegen);
                 return true;
             case BCG_SQRT:
                 EmitSqrt(args, rets);

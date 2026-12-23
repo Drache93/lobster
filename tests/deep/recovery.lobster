@@ -16,6 +16,10 @@ def recovery_tests():
     let ok, okerr = compile_run_code("return 1 + 2", [], 100)
     test_eq(okerr, nil)
     test_eq(ok, "3")
+    expect_errors("def f(): return", []::string)
+    expect_errors("def f() -> int, void: return 1, 2\nprint(f())",
+                  [ "`void` must be the only return type" ])
+    expect_errors("def f() -> void, int", [ "`void` must be the only return type" ])
 
     // The default is to stop at the first error, and max_errors caps the count.
     expect_errors("print(a)\nprint(b)\nprint(c)\n", [ "unknown identifier `a`" ], 1)
@@ -64,7 +68,16 @@ def recovery_tests():
         print(f(1))
         """, [ "`:` expected, found `indentation`" ])
     expect_errors("def f(x) return x\nprint(f(1))\n", [ "`:` expected, found `return`" ])
+    expect_errors("""
+        def f(x:int) -> int
+        def f(x:int): return x
+        print(z)
+        """, [ "declared both as function type and regular function", "unknown identifier `z`" ])
+    expect_errors("def f(x:int) -> int\ndef f(x:int):",
+                  [ "declared both as function type and regular function" ])
     expect_errors("let f = fn(x) x + 1\nprint(f(1))\n", [ "`:` expected, found `x`" ])
+    let params = concat_string(map(1025) i: "p{i}:int", ",")
+    expect_errors("let f = fn({params}): 1", [ "too many arguments for anonymous function" ])
     expect_errors("""
         let x = 1
         if x
@@ -86,7 +99,18 @@ def recovery_tests():
     expect_errors("let x = (1 + 2\nlet y = 3\n",
                   [ "`)` expected, found `let`", "unmatched \'(\' at end of file" ])
 
+    expect_errors("""
+        class C<T>:
+            x:T
+        let c = C<int>
+            42
+        print(z)
+        """, [ "`\{` expected, found `indentation`", "unknown identifier `z`" ])
+
     // Declarations with errors in them still get declared.
+    expect_errors("let x\nlet x:int = 1\nprint(z)\n",
+                  [ "a variable pre-declaration must have a type specified", "unknown identifier `z`" ])
+    expect_errors("let y:int\nlet y = 1\n", [ "must specify same type as pre-declaration" ])
     expect_errors("""
         class A:
             x:int
@@ -126,6 +150,14 @@ def recovery_tests():
         let a:A<int> = A<int, int> { 1, 2 }
         print(a.x)
         """, [ "too few type specializers" ])
+    expect_errors("""
+        class A
+        class Bad = A<int>
+        class A:
+            x = 1
+        class AlsoBad = A<int>
+        print(A {}.x)
+        """, [ "must specialize fully defined type", "does not take generic parameters" ])
     expect_errors("""
         enum E:
             a
@@ -189,6 +221,16 @@ def recovery_tests():
         print(1)
         """, [ "`)` expected", "unmatched \'(\' at end of file" ])
     expect_errors("member x = 1\nprint(1)\n", [ "member declaration outside of class scope" ])
+    expect_errors("""
+        def f(n):
+            static t = typeof n
+            return t
+        class C:
+            def m(_x):
+                member y = _x
+                return y
+        """, [ "local variable `n` cannot be used in a `static` initializer",
+               "local variable `_x` cannot be used in a `member` initializer" ])
     // An inheritance cycle is broken where it would be completed.
     expect_errors("class A\nclass B : A\nclass A : B\nlet x = 1 2\nprint(A \{\}.x)\n",
                   [ "inheritance cycle in type `A`", "end of line expected, found `2`" ])
@@ -240,6 +282,20 @@ def recovery_tests():
     expect_errors("""
         def f(a:int, b = 0.0): return a
         def f(a:string, b = -0.0): return a
+        """, [ "default argument 1 must be same as previous overload" ])
+    expect_errors("""
+        class Number:
+            pick:int
+        def pick(n:Number): return n.pick + 100
+        let num = Number { 1 }
+        def f(a:int, b = num.pick): return b
+        def f(a:string, b = num.pick()): return b
+        """, [ "default argument 1 must be same as previous overload" ])
+    expect_errors("""
+        let p = int2 { 1, 2 }
+        def x(v:int2): return v.x + 1
+        def f(a:int, b = p.x): return b
+        def f(a:string, b = x(p)): return b
         """, [ "default argument 1 must be same as previous overload" ])
     // A nan is the same default as another one.
     let nanret, nanerr = compile_run_code("""

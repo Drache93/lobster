@@ -90,6 +90,13 @@ queryDefinition(settings, 'testFixture/valid.lobster', 'valid.lobster', 12, 'pri
 			"Incorrect type for parameter?", signature.parameters[0]);
 	});
 
+queryDefinition(settings, 'testFixture/valid.lobster', 'valid.lobster', 12, 'set_print_quoted')
+	.then(result => {
+		const signature = result.signature as LobsterFunctionSignature;
+		assert(signature?.parameters[0].type == 'bool' && signature.returns?.join() == 'bool',
+			"Boolean parameter and return type?", result);
+	});
+
 console.log("Splitting signatures");
 assert(splitList("d:dictionary<K, V>, f:function(x:int, y:int) -> int").length == 2,
 	"Split inside brackets?");
@@ -166,6 +173,8 @@ console.log("Finding references");
 			.then(r => assert(r.declartionLocation?.line == 36, "Block argument, on the line of its function?", r));
 		queryDefinition(settings, file, 'references.lobster', 43, 'w')
 			.then(r => assert(r.declartionLocation?.line == 43, "Argument of a default argument's function value?", r));
+		queryDefinition(settings, file, 'references.lobster', 68, 'box.item.count')
+			.then(r => assert(r.declartionLocation?.line == 64, "Field through a generic receiver?", r));
 	});
 }
 
@@ -336,6 +345,20 @@ console.log("Querying functions and their parameters");
 	query(4, 'a').then(r => assert(r.signature && 'type' in r.signature && r.signature.type == "int",
 		"Parameter of a called function?", r));
 	query(6, 'c').then(r => assert(r.declartionLocation?.line == 6, "Parameter of an uncalled function?", r));
+}
+
+console.log("Indexing calls through variables");
+{
+	const file = path.resolve('testFixture/callbacks.lobster');
+	const indexFile = path.resolve('out', 'callbacks-index.json');
+	parseLobster(settings, file, indexFile).then(() => {
+		const program = ProgramIndex.read(indexFile, name => path.resolve('testFixture', name))!;
+		const calls = (name: string) =>
+			program.defs.find(d => d.kind == 'var' && d.name == name)?.uses.map(u => u.line).join();
+		assert(calls('callback') == '3', "Call through a function type?", calls('callback'));
+		assert(calls('increment') == '4', "Call through an inferred function?", calls('increment'));
+		assert(calls('f') == '6', "Call in an unused function?", calls('f'));
+	});
 }
 
 console.log("Indexing definitions");

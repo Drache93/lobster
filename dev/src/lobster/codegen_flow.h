@@ -38,8 +38,7 @@ struct CodeGenFlow : virtual CodeGenBase {
     // "no fail" version. Small enough to be worth not calling for. defslots is 1 when the value
     // stays on the stack for whoever follows. The jump goes to `lab`, or to a new label.
     // The value the jump keeps as the result can be of another kind than the result, when the
-    // typechecker decided only its truth matters, see TypeCheckAndOr, in which case the jump
-    // converts it: a false scalar is the nil, and either scalar the other.
+    // typechecker decided only its truth matters, see TypeCheckAndOr.
     int EmitJumpCond(bool onfail, int defslots, VKind k, VKind resk, int lab = -1) {
         TrackUseDef(1, defslots);
         if (lab < 0) lab = Label();
@@ -50,26 +49,15 @@ struct CodeGenFlow : virtual CodeGenBase {
         // reads the slot; when it is consumed here the expression is used as is, since the
         // flush only drops it.
         if (defslots) Flush();
-        auto e = Operand(v, onfail ? 2 : 15);
         auto test = TruthOperand(v, onfail ? 2 : 15).text;
         if (!defslots) Flush();
         if (k == resk || !defslots) {
             append(cb, "    if (", onfail ? "!" : "", test, ") goto block", lab, ";\n");
             return lab;
         }
-        // The test stays the whole condition, while the conversion below takes the value as
-        // the operand of a cast.
-        auto cond = Parens(e, 2).text;
-        string conv;
-        switch (resk) {
-            case VK_FLOAT: conv = cat("(double)", cond); break;
-            case VK_INT: conv = k == VK_FLOAT ? cat("(long long)", cond)
-                                              : cat("(long long)(", cond, " != 0)"); break;
-            default:
-                // Between two kinds of reference only a false one gets kept, but say what it is.
-                conv = IsRefKind(k) ? cat("(", CType(resk), ")", cond) : "0";
-                break;
-        }
+        // In (x and y) or z, a false x only needs to be false in y's slot.
+        // Their types can be unrelated, e.g. a nil pointer and a float.
+        auto conv = onfail ? (resk == VK_FLOAT ? "0.0" : "0") : ReadAs(v, resk);
         append(cb, "    if (", onfail ? "!" : "", test, ") { ", WriteText(Slot(1, resk), conv),
                " goto block", lab, "; }\n");
         return lab;
@@ -185,9 +173,13 @@ struct CodeGenFlow : virtual CodeGenBase {
 
     void Generate(const While &node, size_t retval) {
         auto loopback = EmitLabelDefBackwards();
-        loops.push_back({ &node, temptypestack.size(), loopback });
+        LoopState loop { &node, temptypestack.size(), loopback };
+        // The condition repeats, so EmitKeep needs a loop here. A break or continue
+        // in it still targets the enclosing loop, as in TypeCheckFlow::Check.
+        loops.push_back(loops.empty() ? loop : loops.back());
         auto jumpout = Label();
         GenCondJump(node.condition, true, jumpout);
+        loops.back() = loop;
         auto break_level = breaks.size();
         Gen(node.wbody, 0);
         loops.pop_back();
@@ -235,11 +227,9 @@ struct CodeGenFlow : virtual CodeGenBase {
 
     // The element the loop is on, at the counter below the object being iterated. The loop
     // condition already established the counter is in range, so this needs no check.
-    // The bitmask says which slots of the element hold a reference the loop now owns.
-    void GenForElem(bool isstring, int defslots, int bitmask, TypeRef elemtype) {
-        TrackUseDef(2, defslots);
-        // Everything but the counter and the object being iterated is the element.
-        auto width = defslots - 2;
+    void GenForElem(bool isstring, TypeRef elemtype, bool owns_refs) {
+        auto width = ValWidth(elemtype);
+        TrackUseDef(2, width + 2);
         auto idx = Read(Slot(2, VK_INT));
         if (isstring) {
             auto str = Read(Slot(1, VK_STRING));
@@ -255,7 +245,8 @@ struct CodeGenFlow : virtual CodeGenBase {
         }
         rc_tag = "forelem";
         for (int i = 0; i < width; i++) {
-            if ((1 << i) & bitmask) GenIncRef(cb, Slot(-i, elemtype, i));
+            if (owns_refs && IsRefNil(SlotType(elemtype, i)->t))
+                GenIncRef(cb, Slot(-i, elemtype, i));
         }
         rc_tag.clear();
     }
@@ -295,18 +286,13 @@ struct CodeGenFlow : virtual CodeGenBase {
                 GenForCounter(2, 3);
                 break;
             case V_STRING:
-                GenForElem(true, 3, 0, type_int);
+                GenForElem(true, type_int, false);
                 break;
             case V_VECTOR: {
                 auto sub = typelt.type->sub;
-                // A single slot element is a reference the loop owns when its type says so, a
-                // struct one has a whole bitmask of them. Unless the loop variable borrows the
-                // element, see SpecIdent::speculative.
-                auto bitmask = !IsRefNil(sub->t)  ? 0
-                             : IsStruct(sub->t)   ? BitMaskForRefStruct(sub)
-                             : node.sid && IsBorrow(node.sid->lt) ? 0
-                                                  : 1;
-                GenForElem(false, ValWidth(sub) + 2, bitmask, sub);
+                // A single reference can be borrowed, see SpecIdent::speculative.
+                auto borrowed = !IsStruct(sub->t) && node.sid && IsBorrow(node.sid->lt);
+                GenForElem(false, sub, !borrowed);
                 break;
             }
             default:
@@ -318,39 +304,37 @@ struct CodeGenFlow : virtual CodeGenBase {
         GenForCounter(1, 2);
     }
 
-    void Generate(const Break & /*node*/, size_t retval) {
-        assert(!retval);
-        (void)retval;
-        assert(!rettypes.size());
+    void GenLoopExit(bool is_break, size_t retval) {
+        assert(rettypes.empty());
         assert(!loops.empty());
-        // The loop's own slots have to be the top of the stack for the pops below to name them.
-        // Temps underneath are fine: an inlined block can sit in an expression that has temps live
-        // across it, and those are still there at the break target, same as on the fall-out path.
-        assert(temptypestack.size() == loops.back().temp_level);
-        int lab = -1;
-        if (Is<For>(loops.back().node)) {
-            // The loop's own two slots come off here, but the code after the break still expects
-            // them to be there, so put them back once the jump is emitted.
-            GenPop(temptypestack[temptypestack.size() - 1]);
-            GenPop(temptypestack[temptypestack.size() - 2]);
-            lab = EmitJump();
+        auto &loop = loops.back();
+        // A jump inside an expression abandons its earlier operands, including owned
+        // arguments. Breaking out of a for also drops its counter and iterable.
+        auto level = loop.temp_level;
+        assert(temptypestack.size() >= level);
+        if (is_break && Is<For>(loop.node)) level -= 2;
+        auto tstackbackup = tstack_size;
+        auto pendingbackup = pending;
+        for (auto i = temptypestack.size(); i > level; i--) GenPop(temptypestack[i - 1]);
+        if (is_break) breaks.push_back(EmitJump());
+        else EmitJumpBack(loop.continue_label);
+
+        // As for a return, the enclosing expression still expects its stack and results
+        // while generating the code after the jump.
+        tstack_size = tstackbackup;
+        pending = std::move(pendingbackup);
+        for (size_t i = 0; i < retval; i++) {
+            rettypes.push_back({ type_undefined, LT_ANY });
             PushTemp();
-            PushTemp();
-        } else {
-            lab = EmitJump();
         }
-        breaks.push_back(lab);
+    }
+
+    void Generate(const Break & /*node*/, size_t retval) {
+        GenLoopExit(true, retval);
     }
 
     void Generate(const Continue & /*node*/, size_t retval) {
-        assert(!retval);
-        (void)retval;
-        assert(!rettypes.size());
-        assert(!loops.empty());
-        // The jump back lands on code generated for this stack depth, so nothing may be left
-        // on top of the loop's own slots here either.
-        assert(temptypestack.size() == loops.back().temp_level);
-        EmitJumpBack(loops.back().continue_label);
+        GenLoopExit(false, retval);
     }
 
     void Generate(const Switch &node, size_t retval) {
@@ -470,37 +454,31 @@ struct CodeGenFlow : virtual CodeGenBase {
         int64_t range = maxi - mini + 1;
         if (num < min_vals || range / num > min_load_factor)
             return false;
-        // Emit jump table version.
-        TrackUseDef(1, 0);
-        GenerateJumpTableMain(node, retval, (int)range, (int)mini, (int)maxi);
-        return true;
-    }
-
-    void GenerateJumpTableMain(const Switch &node, size_t retval, int range, int mini, int maxi,
-                               const vector<vector<int>> *case_values = nullptr) {
-        auto deflab = Label();
-        vector<int> ilab(range + 1, deflab);
-        // Figure out labels first, so we can generate code for it all at once.
-        vector<int> labels;
+        // Inlining can turn different expressions into overlapping constant patterns
+        // after type checking. As in the sequential switch, the first match wins.
+        vector<vector<int>> case_values(node.cases->children.size());
+        vector<bool> claimed((size_t)range);
         for (auto [i, n] : enumerate(node.cases->children)) {
-            auto cas = AssertIs<Case>(n);
-            auto lab = Label();
-            labels.push_back(lab);
-            for (auto c : cas->pattern->children) {
-                if (case_values) {
-                    ilab[i] = lab;
-                } else {
-                    auto [istart, iend] = get_range(c);
-                    assert(istart && iend);
-                    for (auto i = istart->integer; i <= iend->integer; i++) {
-                        ilab[i - mini] = lab;
-                    }
+            for (auto c : AssertIs<Case>(n)->pattern->children) {
+                auto [istart, iend] = get_range(c);
+                for (auto v = istart->integer; v <= iend->integer; v++) {
+                    if (claimed[v - mini]) continue;
+                    claimed[v - mini] = true;
+                    case_values[i].push_back((int)v);
                 }
             }
         }
+        TrackUseDef(1, 0);
+        GenerateJumpTableMain(node, retval, case_values);
+        return true;
+    }
+
+    void GenerateJumpTableMain(const Switch &node, size_t retval,
+                               const vector<vector<int>> &case_values) {
         // The cases are jump targets, so what is on the stack has to be in its slots.
         string on;
-        if (case_values) {
+        auto on_types = IsDynamicType(node.value->exptype);
+        if (on_types) {
             // The case labels are the type indices themselves, so the value to switch on is the one
             // the object carries, or the type slot of a struct in an abstract struct family, which
             // is the first of its slots, see GenerateTypeDispatch.
@@ -508,9 +486,6 @@ struct CodeGenFlow : virtual CodeGenBase {
                 ? FamilyIndexText(Slot(ValWidth(node.value->exptype), VK_INT),
                                   *node.value->exptype->udt->family_root)
                 : TypeIdOf(Read(Slot(1, VK_OBJECT)));
-        } else if (node.vtable_idx >= 0) {
-            on = cat("GetTypeSwitchID(vm, ", Read(Slot(1, VK_OBJECT)), ", ", node.vtable_idx,
-                     ")");
         } else {
             on = Read(Slot(1, VK_INT));
         }
@@ -518,7 +493,7 @@ struct CodeGenFlow : virtual CodeGenBase {
         if (cpp) {
             append(cb, "    switch (", on, ") {\n");
         } else {
-            append(cb, "    { ", node.vtable_idx >= 0 ? "int" : "long long", " top = ", on,
+            append(cb, "    { ", on_types ? "int" : "long long", " top = ", on,
                    "; switch (top) {\n");
         }
         vector<int> exitswitch;
@@ -526,30 +501,14 @@ struct CodeGenFlow : virtual CodeGenBase {
         for (auto [i, n] : enumerate(node.cases->children)) {
             bs.Start();
             auto cas = AssertIs<Case>(n);
-            auto lab = labels[i];
             auto is_last = n == node.cases->children.back();
-            // Don't actually emit labels because C code turns these into "case"
-            if (cas->pattern->children.empty()) {
-                lab = deflab;
-            }
             TrackUseDef(0, 0);
             Flush();
             append(cb, "    ");
-            if (case_values) {
-                for (auto v : (*case_values)[i]) append(cb, "case ", v, ":");
-                // A type dispatch has a case for every type the value can have, so the last one
-                // takes any other value as well, which is also where a default case sits.
-                // Without a default the C compiler has to assume the switch can be skipped, and
-                // then sees the slots the cases write to as possibly uninitialized after it.
-                assert(lab != deflab || is_last);
-                if (is_last) append(cb, "default:");
-            } else {
-                auto t = ilab.data();
-                for (auto v = mini; v <= maxi; v++) {
-                    if (*t++ == lab) append(cb, "case ", v, ":");
-                }
-                if (*t++ == lab) append(cb, "default:");
-            }
+            for (auto v : case_values[i]) append(cb, "case ", v, ":");
+            // A type switch is exhaustive. Mark the last case as the default so the C
+            // compiler knows that the slots holding the result are always initialized.
+            if (cas->pattern->children.empty() || (on_types && is_last)) append(cb, "default:");
             // A case body may stay pending until after the switch, so labels need a statement.
             cb += ";\n";
             Generate(*cas, retval);
@@ -567,36 +526,21 @@ struct CodeGenFlow : virtual CodeGenBase {
     }
 
     void GenerateTypeDispatch(const Switch &node, size_t retval) {
-        auto dispatch_udt = node.value->exptype->udt;
-        auto de = dispatch_udt->dispatch_table[node.vtable_idx].get();
-        assert(de->dispatch_root && !de->sf && de->returntype.Null() &&
-               de->subudts_size == dispatch_udt->subudts.size());
-        (void)de;
         // The value is borrowed, so its slots are just given up.
         TrackUseDef(ValWidth(node.value->exptype), 0);
-        int range = (int)node.cases->children.size();
-        // Which case each type the value can have belongs to is known right here, and so is the
-        // type index each of those types carries, so the switch tests that index directly. Going
-        // thru GetTypeSwitchID instead would be two dependent loads at runtime (the type table for
-        // the vtable offset, then the vtable for the case) to arrive at the same constant.
-        vector<vector<int>> case_values(range);
-        for (auto sub : dispatch_udt->subudts) {
-            auto sde = sub->dispatch_table[node.vtable_idx].get();
-            if (!sde || sde->case_index < 0) continue;
-            assert(sde->case_index < range);
-            // A struct in an abstract struct family carries its family index instead, which
-            // makes for a dense switch.
-            case_values[sde->case_index].push_back(IsStruct(node.value->exptype->t)
-                                                       ? sub->FamilyIndex()
-                                                       : (int)GetTypeTableOffset(&sub->thistype));
+        // Use the cases selected during typechecking, even if inlining narrowed the receiver.
+        vector<vector<int>> case_values(node.cases->children.size());
+        for (auto [sub, index] : node.type_cases) {
+            case_values[index].push_back(sub->family_root ? sub->FamilyIndex()
+                                                         : (int)GetTypeTableOffset(&sub->thistype));
         }
-        GenerateJumpTableMain(node, retval, range, 0, range - 1, &case_values);
+        GenerateJumpTableMain(node, retval, case_values);
     }
 
     void Generate(const Case &node, size_t retval) {
         if (node.cbody->Arity()) {
             Gen(node.cbody, retval);
-            if (retval) TakeTemp(1, true);
+            TakeTemp(retval, true);
         } else {
             // An empty default case signals runtime error for enums. An `out_of_range` case takes
             // the exact same slot, but has a user block to run instead, so it is never empty.

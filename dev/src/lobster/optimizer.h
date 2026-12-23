@@ -229,7 +229,7 @@ Node *IsType::Optimize(Optimizer &opt) {
     auto ic = new IntConstant(line, cval.i);
     ic->from = opt.st.default_bool_type->Lookup(cval.i);
     Node *r = opt.Typed(exptype, LT_ANY, ic);
-    if (child->SideEffectRec() || child->MayTrapRec()) {
+    if (child->MustEvaluate()) {
         r = opt.Typed(exptype, LT_ANY, new Seq(child->line, child, r));
         child = nullptr;
     }
@@ -382,7 +382,8 @@ Node *Call::Optimize(Optimizer &opt) {
         auto def = AssertIs<Define>(list->children[i]);
         assert(def->tsids.size() == 1);
         auto sid = def->tsids[0].sid;
-        if (!sid->id->single_assignment || opt.freevar_reads[sid->idx]) continue;
+        if (!sid->id->single_assignment || sid->id->struct_field_assign ||
+            opt.freevar_reads[sid->idx]) continue;
         bs.push_back({ i, sid, def->child->IsConstProp(sid->type) ? def->child : nullptr, false });
     }
     if (!bs.empty()) {
@@ -396,7 +397,7 @@ Node *Call::Optimize(Optimizer &opt) {
         for (auto &b : bs) {
             if (b.con) opt.Changed();
             auto def = AssertIs<Define>(list->children[b.idx]);
-            if (b.named || def->child->SideEffectRec() || def->child->MayTrapRec()) continue;
+            if (b.named || def->child->MustEvaluate()) continue;
             delete def;
             list->children[b.idx] = nullptr;
             removed = true;
@@ -416,7 +417,8 @@ Node *Call::Optimize(Optimizer &opt) {
     // an operand, a piece of a string append, a constant to fold.
     if (auto ib = Is<InlineBlock>(r); ib && ib->children.size() == 1 && !jumps &&
         exptype->NumValues() == 1 && !Is<InlineReturn>(ib->children[0]) &&
-        ib->children[0]->exptype->NumValues() == 1) {
+        ib->children[0]->exptype->NumValues() == 1 &&
+        (exptype->t != V_INT || exptype->Equal(*ib->children[0]->exptype))) {
         r = ib->children[0];
         ib->children.clear();
         delete ib;

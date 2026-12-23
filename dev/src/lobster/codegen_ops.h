@@ -254,15 +254,12 @@ struct CodeGenOps : virtual CodeGenBase {
     void GenConcatOp(const BinOp *n, size_t retval) {
         // Exception to the code below, since we want to generate an efficient concatenation
         // of any number of strings.
-        node_small_vector strs;
-        FlattenConcat(n, strs);
+        auto strs = FlattenConcat(n);
         // TODO: we can even detect any ToString nodes here and generate an even more efficient
         // call that does I2S etc inline with even fewer allocations.
-        for (auto s : strs) {
-            Gen(s, retval);
-            TakeTemp(retval, false);
-        }
+        for (auto s : strs) Gen(s, retval);
         if (!retval) return;
+        TakeTemp(strs.size(), false);
         auto nstrs = (int)strs.size();
         TrackUseDef(nstrs, 1);
         auto d = SlotVar(regso - nstrs, RTT_STRING);

@@ -302,6 +302,23 @@ def declcheck_order_tests():
                  "class Sub : Base\n    y = 2\n" +
                  "class Base:\n    x = 1\n" +
                  "let s = Sub \{\}\nreturn s.x + s.y", "3")
+    expect_dk_ok("""
+        class Base
+        class Middle : Base
+            y = 2
+        class Sub : Middle
+            z = 3
+            def bump():
+                member_frame n = 4
+                return ++n
+        class Base:
+            x = 1
+        let s = Sub {}
+        return s.x + s.y + s.z + s.bump()
+        """, "11")
+    expect_error("class Base\nclass Sub : Base\n    x = 2\nclass Base:\n    x = 1\nreturn 0",
+                 "is also a field of superclass")
+    expect_dk_ok("struct Base\nstruct Sub : Base\nstruct Base:\n    x = 1\nreturn Sub \{\}.x", "1")
 
     // A pre-declared class whose definition statement sits in a position the
     // typechecker visits after the constructing call can still be constructed.
@@ -373,6 +390,8 @@ def declcheck_order_tests():
 
     // An inheritance cycle formed thru a pre-declaration is an error.
     expect_error("class A\nclass B : A\nclass A : B\nreturn 1", "inheritance cycle")
+    expect_error("struct A\nstruct B : A\n    x:int\nstruct A : B\n    attribute serializable\n",
+                 "inheritance cycle")
 
     // A struct that directly contains itself is an error.
     expect_error("struct S:\n    x:int\n    s:S\nreturn 1", "self-referential")
@@ -392,6 +411,14 @@ def declcheck_order_tests():
 
     // A pre-declaration continued by an abstract declaration has one specialization, which
     // is what its subclasses and every use in between refer to.
+    expect_dk_ok("""
+        struct Root
+        struct Child : Root
+            attribute serializable
+            x = 42
+        abstract struct Root
+        return Child {}.x
+        """, "42")
     expect_dk_ok("class PA\nabstract class PA\nclass PB : PA\n    x = 1\n" +
                  "def pf(a:PA) -> int: return if a is PB: 1 else: 0\n" +
                  "return pf(PB \{\})", "1")
@@ -508,5 +535,9 @@ def declcheck_order_tests():
                  "abstract struct Base\n" +
                  "let o = Outer \{ Sub \{ 2 \}, 3 \}\n" +
                  "return o[0]", "numeric struct")
+
+    // Completing the family root also checks the earlier member's field default.
+    expect_dk_ok("struct Base\nstruct Sub : Base\n    x = 42\n" +
+                 "abstract struct Base\nreturn Sub \{\}.x", "42")
 
 declcheck_order_tests()

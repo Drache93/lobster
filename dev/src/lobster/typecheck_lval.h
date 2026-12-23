@@ -95,7 +95,7 @@ struct TypeCheckLval : virtual TypeCheckLocations {
                     }
                     // In addition, the initializer may already cause the type to be promoted.
                     // a:string? = ""
-                    FlowItem fi(p.sid, var.type, node.child->exptype);
+                    FlowItem fi(p.sid, var.type, node.child->exptype->Get(i));
                     AssignFlowPromoteFI(fi);
                 }
             }
@@ -143,34 +143,33 @@ struct TypeCheckLval : virtual TypeCheckLocations {
     }
 
     Node *Check(AssignList &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
-        for (auto &c : node.children) {
-            if (c != node.children.back()) {
-                TT(c, 1, LT_BORROW);
-                DecBorrowers(c->lt, node);
-                if (auto idr = Is<IdentRef>(c)) FlipSpeculative(idr->sid);
-                if (!Is<IdentRef>(c) && !Is<Dot>(c)) {
-                    ErrorAlways(node,
-                                   "assignment list elements must be variables or class members");
-                }
-            } else {
-                TT(c, node.children.size() - 1, LT_MULTIPLE /*unused*/, {}, & node.children);
-                if (c->Terminal(*this)) ErrorAlways(node, "assigned expression never completes");
+        // Variables assigned to and fields both own their values. Codegen evaluates
+        // the RHS first and stores right to left, so a write can change which
+        // fields are safe to access in a target to its left.
+        auto &right = node.children.back();
+        auto count = node.children.size() - 1;
+        TT(right, count, LT_KEEP);
+        if (right->Terminal(*this)) ErrorAlways(node, "assigned expression never completes");
+        auto mr = Is<MultipleReturn>((Node *)SkipCoercions(right));
+        for (size_t i = count; i-- > 0; ) {
+            auto &left = node.children[i];
+            TT(left, 1, LT_BORROW);
+            DecBorrowers(left->lt, node);
+            if (auto idr = Is<IdentRef>(left)) {
+                FlipSpeculative(idr->sid);
+                // TT pads a short result with error types, but there are no expressions for them.
+                if (mr && i < mr->Arity()) RecordOwningAlias(*idr->sid, mr->children[i], nullptr);
+            } else if (!Is<Dot>(left)) {
+                Error(node, "assignment list elements must be variables or class members");
+                continue;
             }
-        }
-        auto mr = Is<MultipleReturn>((Node *)SkipCoercions(node.children.back()));
-        for (size_t i = 0; i < node.children.size() - 1; i++) {
-            auto left = node.children[i];
-            if (!Is<IdentRef>(left) && !Is<Dot>(left)) continue;  // Reported above.
-            TypeRef righttype = node.children.back()->exptype->Get(i);
-            if (auto idr = Is<IdentRef>(left); idr && mr)
-                RecordOwningAlias(*idr->sid, mr->children[i], nullptr);
+            TypeRef righttype = right->exptype->Get(i);
             CheckLval(left, righttype);
             FlowItem fi(*left, left->exptype);
-            assert(fi.IsValid());
-            AssignFlowDemote(fi, righttype, CF_NONE, node);
+            if (fi.IsValid()) left->exptype = AssignFlowDemote(fi, righttype, CF_NONE, node);
             SubTypeT(righttype, left->exptype, node, "right");
             StorageType(left->exptype, *left);
-            // TODO: should call tc.AssignFlowPromote(*left, vartype) here?
+            if (fi.IsValid()) AssignFlowPromote(*left, righttype);
         }
         return VoidNode(node);
     }
@@ -224,17 +223,7 @@ struct TypeCheckLval : virtual TypeCheckLocations {
     }
 
     Node *Check(Assign &node, size_t reqret, TypeRef /*parent_bound*/) {
-        if (auto nn = OperatorOverload(node, reqret)) return nn;
-        if (LvalueLifetime(*node.left, false) == LT_UNDEF) {
-            // A variable that is not initialized yet, or of a function not even typechecked
-            // yet, which the left side reported: there is nothing to assign to.
-            TT(node.right, 1, LT_ANY);
-            return GiveUp(node);
-        }
-        // An assigned variable owns, which decides how the right hand side is adjusted below.
-        if (auto idr = Is<IdentRef>(node.left)) FlipSpeculative(idr->sid);
-        DecBorrowers(node.left->lt, node);
-        TT(node.right, 1, LvalueLifetime(*node.left, false));
+        if (auto nn = CheckAssignmentOperands(node, reqret)) return nn;
         if (node.right->Terminal(*this)) ErrorAlways(node, "assigned expression never completes");
         if (auto idr = Is<IdentRef>(node.left)) RecordOwningAlias(*idr->sid, node.right, nullptr);
         CheckLval(node.left, node.right->exptype);
@@ -288,9 +277,8 @@ struct TypeCheckLval : virtual TypeCheckLocations {
             EnsureUDTChecked(*udt, node);
             node.exptype = udt->sfields[fieldidx].type;
             if (node.exptype.Null()) {
-                node.exptype = type_error;
-                Error(node, "type of field ", Q(field.id->name),
-                                " cannot be inferred here, give it an explicit type");
+                return ErrorNode(node, "type of field ", Q(field.id->name),
+                                 " cannot be inferred here, give it an explicit type");
             }
         }
         FlowItem fi(node, node.exptype);
@@ -308,6 +296,7 @@ struct TypeCheckLval : virtual TypeCheckLocations {
     Node *Check(Indexing &node, size_t reqret, TypeRef /*parent_bound*/) {
         if (auto nn = OperatorOverload(node, reqret)) return nn;
         TT(node.index, 1, LT_BORROW);
+        if (auto ic = Is<IntConstant>(node.index)) node.elem = st.ElemField(ic->integer);
         DecBorrowers(node.index->lt, node);
         auto vtype = node.object->exptype;
         auto itype = node.index->exptype;

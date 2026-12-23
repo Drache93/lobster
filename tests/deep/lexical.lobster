@@ -61,6 +61,15 @@ def lexical_tests():
     test_eq(one -inf, -inf)
     test_eq(one +inf, inf)
     test_eq(one -infinity, -inf)
+    // Type arguments and field widths can end immediately before an initializer.
+    class LexBox<T>:
+        x:T
+        bits:int<8>=42
+    let box:LexBox<LexBox<int>>=LexBox<LexBox<int>> { LexBox<int> { 5 } }
+    test_eq(box.x.x, 5)
+    test_eq(box.bits, 42)
+    test_true(box.bits>=box.x.x)
+    test_eq(box.bits>>1, 21)
     // "1.e2" is NOT a float literal: a "." followed by an identifier start is
     // parsed as a field/method dereference on the int 1 instead.
     def _inc_int(x:int): return x + 1
@@ -83,6 +92,8 @@ def lexical_tests():
     // Strings may hold any bytes, including zeros.
     test_eq("a\x00b".length, 3)
     test_eq("a\x00b"[1], 0)
+    test_eq("a\u0000b", "a\x00b")
+    test_eq('a\u0000b', 0x610062)
     test_eq("\n".length, 1)
     test_eq("\n"[0], 10)
     test_eq("\"", "\x22")
@@ -104,8 +115,13 @@ line2""", "line1\nline2")
         indented
         lines""", "indented\nlines")
 
-    // Nested comments. /* outer /* inner */ still a comment */
+    // A comment separates the function name from its argument like a space.
     test_eq(1, /* mid-expression comment */ 1)  // line comment after.
+    def add_one(n): return n + 1
+    test_eq(add_one/* gap */2, 3)
+    test_eq(add_one/**/(2) * 3, 7)
+    test_eq(add_one// gap
+(2) * 3, 7)
 
     // A linefeed after a token that indicates an incomplete expression
     // continues the expression.

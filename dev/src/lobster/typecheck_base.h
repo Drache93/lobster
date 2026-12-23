@@ -57,6 +57,7 @@ struct TypeCheckBase {
     struct LoopFlow {
         vector<TypeRef> entry;
         vector<FlowDemotion> demoted;
+        bool has_break = false;
     };
     struct Scope {
         SubFunction *sf = nullptr;
@@ -116,8 +117,7 @@ struct TypeCheckBase {
 
     // This is the central function thru which all typechecking flows, so we can conveniently
     // match up what the node produces and what the recipient expects.
-    void TT(Node *&n, size_t reqret, Lifetime recip, TypeRef parent_bound = {},
-            node_small_vector *idents = nullptr) {
+    void TT(Node *&n, size_t reqret, Lifetime recip, TypeRef parent_bound = {}) {
         STACK_PROFILE;
         // The rest of a dead function being skipped is not typechecked at all, see
         // SkipDeadCode.
@@ -164,7 +164,7 @@ struct TypeCheckBase {
             }
         }
         // Check if we need to do any lifetime adjustments.
-        AdjustLifetime(n, recip, idents);
+        AdjustLifetime(n, recip);
     }
 
     void TypeCheckList(List *n, Lifetime lt, TypeRef parent_bound = {}) {
@@ -394,6 +394,22 @@ struct TypeCheckBase {
 
     // Type compatibility, unification, and coercions.
 
+    // Includes every variable unified with `var`: they will all be overwritten together.
+    static bool ContainsVar(UnTypeRef type, UnTypeRef var) {
+        while (type->Wrapped() || type->t == V_TYPEID) type = type->sub;
+        if (type->t == V_TUPLE) {
+            for (auto &e : *type->tup)
+                if (ContainsVar(e.type, var)) return true;
+        } else if (type->t == V_VAR) {
+            auto v = type;
+            do {
+                if (v.get() == var.get()) return true;
+                v = v->sub;
+            } while (v.get() != type.get());
+        }
+        return false;
+    }
+
     // FIXME: unifying UnTypeRef ideally should be fixed in the callers.
     // Binds the type variable `hasvar` to `type`. Returns false, binding nothing, when the
     // variable is the element type of a nil (var_parent == V_NIL) and `type` cannot be
@@ -411,15 +427,9 @@ struct TypeCheckBase {
             if (type->t == V_NIL) type = type->sub;
             if (type->t != V_VAR && type->t != V_TYPEVAR && !st.IsNillable(type)) return false;
         }
-        if (type->t == V_VAR) {
-            // If these two are already part of the same cycle, don't do the swap, which
-            // could disconnect the cycle!
-            auto v = hasvar;
-            do {  // Loop thru all vars in unification cycle.
-                if (&*v == &*type) return true;  // Same cycle.
-                v = v->sub;
-            } while (&*v != &*hasvar);  // Force TypeRef pointer comparison.
-        }
+        // A variable already in this cycle needs no binding. A composite type containing
+        // one would become its own element, e.g. when pushing an empty vector into itself.
+        if (ContainsVar(type, hasvar)) return type->t == V_VAR;
         if (would_bind) {
             *would_bind = true;
             return true;
@@ -469,6 +479,7 @@ struct TypeCheckBase {
             case V_FLOAT:
                 return type->t == V_INT && (cf & CF_COERCIONS);
             case V_INT:
+                if (cf & CF_EXACTTYPE) return false;
                 return (type->t == V_TYPEID && (cf & CF_COERCIONS)) ||
                        (type->t == V_INT && !bound->e);
             case V_FUNCTION:
@@ -478,7 +489,15 @@ struct TypeCheckBase {
                        type->sf->returntype->t == V_VOID &&
                        type->sf->args.empty();
             case V_NIL: {
+                // An alias of a mutable vector must accept exactly the same elements,
+                // both nil itself and the same type of non-nil values.
+                if (cf & CF_EXACTTYPE)
+                    return type->t == V_NIL &&
+                           UnConvertsTo(type->Element(), bound->Element(), cf, V_NIL, V_NIL);
                 auto scf = ConvertFlags(cf & CF_UNIFICATION);
+                // The nil wrapper doesn't introduce an alias. Only the outermost vector
+                // can be fresh or read-only, so V_VECTOR consumes this flag.
+                if (cf & CF_COVARIANT) scf = ConvertFlags(scf | CF_COVARIANT);
                 return (type->t == V_NIL && UnConvertsTo(type->Element(), bound->Element(), scf, V_NIL, V_NIL)) ||
                        (!type->Numeric() && type->t != V_VOID && !IsStruct(type->t) &&
                         UnConvertsTo(type, bound->Element(), scf, type_parent, V_NIL)) ||
@@ -500,13 +519,13 @@ struct TypeCheckBase {
             }
             case V_STRUCT_R:
             case V_STRUCT_S: {
-                if (type->t != bound->t) return false;
+                // A mutable vector must retain its element type even for identical layouts.
+                if (type->t != bound->t || (cf & CF_EXACTTYPE)) return false;
                 auto sd = SuperDistance(bound->udt, type->udt);
                 if (sd < 0) return false;
                 // The members of an abstract struct family all have the family's layout, so
-                // a value converts to any of its supertypes in it, like an object does (and
-                // like for those, only to the exact type as a vector element).
-                if (bound->udt->family_root) return cf & CF_EXACTTYPE ? sd == 0 : true;
+                // a value converts to any of its supertypes in it, like an object does.
+                if (bound->udt->family_root) return true;
                 // A struct is exactly its fields, so a subclass only converts to a superclass
                 // that adds none: losing the extra ones would be a silent truncation.
                 return type->udt->sfields.size() == bound->udt->sfields.size();
@@ -872,8 +891,6 @@ struct TypeCheckBase {
         return !arg.sid->id->single_assignment || argtype->t == V_STRUCT_R;
     }
 
-    // Dispatch tables, shared by dynamic dispatch and switches on types.
-
     // Adds an entry to the dispatch table of each class in root.subudts (which includes
     // `root`), at the first index free in all of them, with `entry(i)` giving the one for
     // root.subudts[i]. Returns the entry of `root`, which stands for the whole dispatch.
@@ -946,27 +963,28 @@ struct TypeCheckBase {
         }
     }
 
-    void AdjustLifetime(Node *&n, Lifetime recip, const node_small_vector *idents = nullptr) {
+    void AdjustLifetime(Node *&n, Lifetime recip) {
         assert(n->lt != LT_UNDEF && recip != LT_UNDEF);
         uint64_t incref = 0, decref = 0;
         auto rtype = n->exptype;
+        recip = LifetimeType(recip);
         for (size_t i = 0; i < rtype->NumValues(); i++) {
             assert (n->lt != LT_MULTIPLE || rtype->t == V_TUPLE);
             auto givenlt = rtype->GetLifetime(i, n->lt);
             auto given = LifetimeType(givenlt);
-            if (idents) recip = LvalueLifetime(*(*idents)[i], false);  // FIXME: overwrite var?
-            recip = LifetimeType(recip);
             if (given != recip) {
                 auto rtt = rtype->Get(i)->t;
                 // Sadly, if it a V_VAR we have to be conservate and assume it may become a ref.
                 if (IsRefNilVar(rtt)) {
                     // Special action required.
-                    if (i >= sizeof(incref) * 8) ErrorAlways(*n, "too many return values");
+                    auto bit = ToLifetime::MaskBit(i);
                     if (given == LT_BORROW && recip == LT_KEEP) {
-                        incref |= 1LL << i;
+                        if (!bit) ErrorAlways(*n, "too many return values");
+                        incref |= bit;
                         DecBorrowers(givenlt, *n);
                     } else if (given == LT_KEEP && recip == LT_BORROW) {
-                        decref |= 1LL << i;
+                        if (!bit) ErrorAlways(*n, "too many return values");
+                        decref |= bit;
                     } else if (given == LT_ANY) {
                         // These are compatible with whatever recip wants.
                     } else if (recip == LT_ANY) {
@@ -990,7 +1008,7 @@ struct TypeCheckBase {
         }
         if (incref || decref) {
             LOG_DEBUG("lifetime adjust for ", NiceName(*n), " to ", incref, "/", decref);
-            MakeLifetime(n, idents ? LT_MULTIPLE: recip, incref, decref);
+            MakeLifetime(n, recip, incref, decref);
         }
     }
 

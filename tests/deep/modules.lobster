@@ -40,6 +40,11 @@ def modules_tests():
         // The dir this file is in relative to the main dir differs between an
         // unittest.lobster run and running deep/test.lobster directly.
         let dir = if read_file("deep/modules.lobster"): "deep" else: "."
+        // In a fresh compilation the last import of only_import is itself a new import.
+        let nested, nestederr = compile_run_code(
+            "import from \"{dir}\"\nimport relimport.only_import\nreturn relimport_inner2()", [])
+        test_eq(nestederr, nil)
+        test_eq(nested, "41")
         expect_errors("import from \"{dir}\"\nimport relimport.nsvars\nreturn nsvars.z",
                       [ "unknown identifier `nsvars.z`" ])
         expect_errors("import from \"{dir}\"\nimport relimport.nsvars\nreturn nsvars.secret_val",
@@ -48,12 +53,51 @@ def modules_tests():
                       [ "unknown type: nsvars.SecretAbs" ])
         expect_errors("private class P\nclass P:\n    x = 1\nreturn 1",
                       [ "private doesn\'t match pre-declaration" ])
+        // Each file can use its own private names on both sides of a nested import.
+        let privret, priverr = compile_run_code("import from \"{dir}\"\n" + """
+            namespace nsvars
+            private let z = 4
+            private enum secret_enum:
+                secret_val = 5
+            private class SecretSub:
+                v = 6
+            import relimport.nsvars
+            return z + secret_val + SecretSub {}.v + secret_check()
+            """, [])
+        test_eq(priverr, nil)
+        test_eq(privret, "92")
         expect_errors("class P\nprivate abstract class P\nreturn 1",
                       [ "private doesn\'t match pre-declaration" ])
         let nsret, nsrerr = compile_run_code(
             "import from \"{dir}\"\nimport relimport.nsvars\nreturn nsvars.sum()", [], 1)
         test_eq(nsrerr, nil)
         test_eq(nsret, "6")
+        // The first token after an import or namespace declaration can use its prefix.
+        let bump, bumperr = compile_run_code(
+            "import from \"{dir}\"\nimport relimport.nsvars\nnsvars.bump()\nreturn nsvars.y", [])
+        test_eq(bumperr, nil)
+        test_eq(bump, "3")
+        let _, prefixerr = compile_run_code("""
+            namespace foo
+            foo.check()
+            def check(): assert true
+            """, [])
+        test_eq(prefixerr, nil)
+        let pathret, patherr = compile_run_code("""
+            namespace foo
+            namespace another.foo.bar
+            let x = 42
+            namespace
+            return another.foo.bar.x
+            namespace
+            """, [])
+        test_eq(patherr, nil)
+        test_eq(pathret, "42")
+        let impret, imperr = compile_run_code(
+            "import from \"{dir}\"\nnamespace relimport\nimport relimport.inner\n" +
+            "return relimport_inner()", [])
+        test_eq(imperr, nil)
+        test_eq(impret, "42")
 
     // color: a 4-float struct, so all float struct math applies.
     test_eq(color_red + color_blue, color { 1.0, 0.0, 1.0, 2.0 })
