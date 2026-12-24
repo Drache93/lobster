@@ -32,6 +32,14 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+
+// Hands the frame back to the browser until it next paints, so a frame is drawn once for each the
+// screen shows. emscripten_sleep(0) is a timer: frames came at their own pace, some drawn and never
+// shown and the rest shown unevenly, so motion stuttered and a slow GPU did work for nothing (worst
+// in Firefox on Windows). A hidden tab has no paints, so the program waits there rather than spin.
+EM_ASYNC_JS(void, WaitForBrowserPaint, (), {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+});
 #endif
 
 #ifdef _MSC_VER
@@ -927,7 +935,7 @@ bool SDLFrame() {
             SDL_GL_SwapWindow(_sdl_window);
             OpenGLPostSwapBuffers();
         #else
-            emscripten_sleep(0);
+            WaitForBrowserPaint();
         #endif
     }
 
